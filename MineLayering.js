@@ -38,6 +38,9 @@ immunity, ion storms block beam sweeping, allies with safe passage do not sweep)
 The dashed red ring is the field as laid, before sweeping and decay. Predictions also feed the Mine Layering overlay.
 Sweeping is predicted from ships whose missions you can see (your own and allies sharing updates) and your starbases.
 Enemy missions are hidden, so you can choose to assume every other visible ship with beams sweeps (worst case).
+Your ships whose path crosses a predicted enemy field get a warning like NU's minefield warning, with the odds of
+hitting mines in the predicted fields (ships move after laying, sweeping and decay, so the final field size counts)
+and the combined odds together with the current enemy fields the predictions leave unchanged.
 
 Change log:
 1.0    Initial release [2026-10-18]
@@ -86,10 +89,15 @@ function wrapper() { // wrapper for injection
 			vgap.plugins["mineLayeringPlugin"].checkTurn();
 		},
 
+		/**
+		 * loaddashboard / showdashboard: leaving the map for the dashboard closes the prediction dialog
+		 */
 		loaddashboard: function () {
+			vgap.plugins["mineLayeringPlugin"].dismissPredictDialog();
 		},
 
 		showdashboard: function () {
+			vgap.plugins["mineLayeringPlugin"].dismissPredictDialog();
 		},
 
 		showsummary: function () {
@@ -103,7 +111,7 @@ function wrapper() { // wrapper for injection
 			plugin.addPredictStyles();
 			if (!plugin.mobile_version) {
 				vgap.map.addMapTool("<span style=\"color:#FFFF00\">Mine Layering</span>", "ShowMinerals", function () { plugin.toggleOverlay(); });
-				vgap.map.addMapTool("<span style=\"color:#FF2020\">Hide Minefields</span>", "ShowMinerals", function () { plugin.toggleHideMinefields(); });
+				vgap.map.addMapTool("<span style=\"color:#FF2020\">Hide Minefields</span>", "ShowMinerals minehidemenu", function () { plugin.toggleHideMinefields(); });
 				vgap.map.addMapTool("<span style=\"color:#FF2020\">Predict Mine Laying</span>", "ShowMinerals minepredictmenu", function () { plugin.togglePredictDialog(); });
 				return;
 			}
@@ -424,6 +432,7 @@ function wrapper() { // wrapper for injection
 		predictionsTurn: null,	//"game:turn" the current predictions were made for
 		turnPredictions: {},	//predictions and dialog setup of the other turns viewed, by "game:turn"
 		draft: null,		//the laying being set up in the dialog, same shape as a prediction
+		editingIndex: null,	//index of the prediction loaded into the dialog for updating, null when adding a new one
 		pickMode: null,		//"ship" or "square" while waiting for a click on the map
 		assumeEnemySweep: false,	//treat every other visible ship with beams as mine sweeping
 		predictColor: "#FF2020",
@@ -452,7 +461,11 @@ function wrapper() { // wrapper for injection
 				"#MinePredictTool .mpt-info { color: #DDDDDD; border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; min-height: 2.8em; }" +
 				"#MinePredictTool .mpt-list { border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; max-height: 150px; overflow-y: auto; }" +
 				"#MinePredictTool .mpt-item { display: flex; justify-content: space-between; gap: 6px; }" +
-				"#MinePredictTool .mpt-item a { color: #FF6060; cursor: pointer; }";
+				"#MinePredictTool .mpt-item a { color: #FF6060; cursor: pointer; }" +
+				"#MinePredictTool .mpt-edit { cursor: pointer; }" +
+				"#MinePredictTool .mpt-edit:hover { color: #FFFF80; }" +
+				"#MinePredictTool .mpt-item.mpt-editing { background: rgba(255,32,32,0.25); }" +
+				"#MinePredictTool .mpt-cancel { display: none; }";
 			head.appendChild(css);
 		},
 
@@ -470,8 +483,10 @@ function wrapper() { // wrapper for injection
 				this.turnPredictions[this.predictionsTurn] = { predictions: this.predictions, draft: this.draft };
 			var stored = this.turnPredictions[key];
 			this.predictionsTurn = key;
-			this.predictions = stored ? stored.predictions : [];
+			this.predictedFieldsCache = null;
+			this.predictions = stored ? stored.predictions : this.loadSavedPredictions(key);
 			this.draft = stored ? stored.draft : null;
+			this.editingIndex = null;
 
 			this.pickMode = null;
 			$("body").css("cursor", "");
@@ -482,11 +497,66 @@ function wrapper() { // wrapper for injection
 			}
 		},
 
+		storageKey: "mineLayeringPlugin.predictions",	//localStorage item: {"game:turn": {saved, predictions}}
+		storageDays: 60,	//saved predictions older than this are dropped
+
+		/**
+		 * All saved predictions, so they survive a browser refresh. Storage can be unavailable (private windows,
+		 * blocked site data), in which case predictions just last until the page is reloaded.
+		 */
+		readSavedPredictions: function () {
+			try {
+				var all = JSON.parse(window.localStorage.getItem(this.storageKey) || "{}");
+				return (all && typeof all == "object") ? all : {};
+			} catch (err) {
+				return {};
+			}
+		},
+
+		loadSavedPredictions: function (key) {
+			var entry = this.readSavedPredictions()[key];
+			return (entry && entry.predictions instanceof Array) ? entry.predictions : [];
+		},
+
+		/**
+		 * Save the current turn's predictions, dropping old turns' entries
+		 */
+		savePredictions: function () {
+			if (this.predictionsTurn == null)
+				return;
+			try {
+				var all = this.readSavedPredictions();
+				if (this.predictions.length > 0)
+					all[this.predictionsTurn] = { saved: Date.now(), predictions: this.predictions };
+				else
+					delete all[this.predictionsTurn];
+				var cutoff = Date.now() - this.storageDays * 24 * 60 * 60 * 1000;
+				for (var k in all) {
+					if (!all[k] || !(all[k].saved > cutoff))
+						delete all[k];
+				}
+				window.localStorage.setItem(this.storageKey, JSON.stringify(all));
+			} catch (err) {
+				console.log("MineLayering plugin: could not save predictions. " + err);
+			}
+		},
+
 		togglePredictDialog: function () {
 			if ($("#MinePredictTool").length)
 				this.closePredictDialog();
 			else
 				this.showPredictDialog();
+		},
+
+		/**
+		 * Close the dialog when leaving the map (dashboard or exiting the game): no map redraw, the map may be gone.
+		 * The predictions themselves are kept.
+		 */
+		dismissPredictDialog: function () {
+			this.pickMode = null;
+			$("body").css("cursor", "");
+			$("#MinePredictTool").remove();
+			$(".minepredictmenu").removeClass("minepredictactive");
 		},
 
 		closePredictDialog: function () {
@@ -583,12 +653,18 @@ function wrapper() { // wrapper for injection
 			$("<button class='mpt-pick-ship' title='Click a ship on the map'>Ship</button>").appendTo(row).on("click", function () { plugin.setPickMode(plugin.pickMode == "ship" ? null : "ship"); });
 			$("<div class='mpt-loc'></div>").appendTo(tool);
 
+			//torp estimate for a foreign ship, whose cargo is hidden: max assumes its lightest mass, min its heaviest
+			row = $("<div class='mpt-row mpt-estimate'><label>Estimate</label></div>").appendTo(tool);
+			$("<button class='mpt-torps-max' title='Assume the lightest possible hull and weapons, leaving the most mass for torps'>Max torps</button>").appendTo(row).on("click", function () { plugin.setTorpsMode("max"); });
+			$("<button class='mpt-torps-min' title='Assume the heaviest possible hull and weapons, leaving the least mass for torps'>Min torps</button>").appendTo(row).on("click", function () { plugin.setTorpsMode("min"); });
+
 			row = $("<div class='mpt-row'></div>").appendTo(tool);
 			$("<label style='width: auto; color: #CCCCCC'><input type='checkbox' class='mpt-enemysweep'/> Assume other ships with beams sweep</label>").appendTo(row);
 
 			$("<div class='mpt-info'></div>").appendTo(tool);
 
 			row = $("<div class='mpt-row' style='justify-content: flex-end; margin-top: 6px'></div>").appendTo(tool);
+			$("<button class='mpt-cancel'>Cancel Edit</button>").appendTo(row).on("click", function () { plugin.resetDraft(); });
 			$("<button class='mpt-clear'>Clear All</button>").appendTo(row).on("click", function () { plugin.clearPredictions(); });
 			$("<button class='mpt-lay'>Lay Minefield</button>").appendTo(row).on("click", function () { plugin.layPrediction(); });
 
@@ -604,6 +680,7 @@ function wrapper() { // wrapper for injection
 				}
 			});
 			tool.on("click", ".mpt-remove", function () { plugin.removePrediction(parseInt($(this).attr("data-index"))); });
+			tool.on("click", ".mpt-edit", function () { plugin.editPrediction(parseInt($(this).attr("data-index"))); });
 
 			//keep interaction with the dialog from reaching the starmap and the NU hotkeys
 			tool.on("mousedown mouseup mousemove click touchstart touchend touchmove keydown keyup keypress wheel", function (e) { e.stopPropagation(); });
@@ -688,9 +765,9 @@ function wrapper() { // wrapper for injection
 							torpText = " - " + ship.ammo + " torps";
 					}
 					else {
-						var estimate = this.estimateMaxTorps(ship, draft.torpId);
+						var estimate = this.estimateTorps(ship, draft.torpId);
 						if (estimate)
-							torpText = " - up to " + estimate.torps + " torps";
+							torpText = " - " + (estimate.min == estimate.max ? estimate.max : estimate.min + "-" + estimate.max) + " torps";
 					}
 					$("<option></option>").val(ship.id).text(this.shipLabel(ship) + torpText).appendTo(select);
 				}
@@ -698,8 +775,12 @@ function wrapper() { // wrapper for injection
 			}
 			else
 				loc.text(draft.x == null ? "Nothing selected" : draft.label);
-			if (!this.pickMode && draft.locType == "ship" && draft.torpsNote)
-				$("<div style='color: #AAAAAA'></div>").text(draft.torpsNote).appendTo(loc);
+			var hasEstimate = !this.pickMode && draft.locType == "ship" && !!draft.torpsNote;
+			if (hasEstimate)
+				$("<div style='color: #AAAAAA'></div>").html(draft.torpsNote).appendTo(loc);
+			tool.find(".mpt-estimate").toggle(hasEstimate);
+			tool.find(".mpt-torps-max").toggleClass("mpt-picking", draft.torpsMode != "min");
+			tool.find(".mpt-torps-min").toggleClass("mpt-picking", draft.torpsMode == "min");
 
 			this.refreshDialogOutcome();
 		},
@@ -714,14 +795,19 @@ function wrapper() { // wrapper for injection
 				return;
 			var draft = this.draft;
 			var valid = draft.x != null && draft.torps > 0;
-			tool.find(".mpt-lay").prop("disabled", !valid);
+			var editing = this.editingIndex != null;
+			tool.find(".mpt-lay").prop("disabled", !valid).text(editing ? "Update Minefield" : "Lay Minefield");
+			tool.find(".mpt-cancel").toggle(editing);
 			tool.find(".mpt-clear").prop("disabled", this.predictions.length == 0);
+			tool.find(".mpt-title").text(editing ? "Predict Mine Laying - editing #" + (this.editingIndex + 1) : "Predict Mine Laying");
 
 			var info = tool.find(".mpt-info");
 			if (!valid)
 				info.text(draft.x == null ? "Choose a square or ship to lay from." : "Enter how many torpedos to lay.");
-			else
-				info.html(this.describeOutcome(this.simulateLaying(this.predictions.concat([draft]), true).results[this.predictions.length]));
+			else {
+				var withDraft = this.predictionsWithDraft();
+				info.html(this.describeOutcome(this.simulateLaying(withDraft.predictions, true).results[withDraft.index]));
+			}
 
 			var list = tool.find(".mpt-list").empty().toggle(this.predictions.length > 0);
 			var outcomes = this.simulateLaying(this.predictions, true).results;
@@ -729,8 +815,10 @@ function wrapper() { // wrapper for injection
 				var p = this.predictions[i];
 				var o = outcomes[i];
 				var race = vgap.getRace(this.raceOf(p.ownerId));
-				var text = (race ? race.adjective : "?") + (p.isWeb ? " web" : "") + ": " + p.torps + " x " + vgap.getTorpedo(p.torpId).name + " at " + p.label + " &rarr; " + o.field.finalRadius + " ly";
-				$("<div class='mpt-item'></div>").html("<span>" + text + "</span>").append($("<a class='mpt-remove' title='Remove'>&#x2715;</a>").attr("data-index", i)).appendTo(list);
+				var text = (i + 1) + ". " + (race ? race.adjective : "?") + (p.isWeb ? " web" : "") + ": " + p.torps + " x " + vgap.getTorpedo(p.torpId).name + " at " + p.label + " &rarr; " + o.field.finalRadius + " ly";
+				var item = $("<div class='mpt-item'></div>").toggleClass("mpt-editing", i === this.editingIndex).appendTo(list);
+				$("<span class='mpt-edit' title='Load into the dialog to change it'></span>").html(text).attr("data-index", i).appendTo(item);
+				$("<a class='mpt-remove' title='Remove'>&#x2715;</a>").attr("data-index", i).appendTo(item);
 			}
 		},
 
@@ -747,6 +835,19 @@ function wrapper() { // wrapper for injection
 				html += ", " + field.sweptUnits + " swept";
 			html += " &rarr; <b style='color:#FF6060'>" + field.finalRadius + " ly</b> after " + (field.sweptUnits > 0 ? "sweep and " : "") + "decay";
 			return html;
+		},
+
+		/**
+		 * Set the torps from a foreign ship's estimate: "max" (lightest possible mass) or "min" (heaviest possible mass)
+		 */
+		setTorpsMode: function (mode) {
+			var draft = this.draft;
+			draft.torpsMode = mode;
+			var ship = draft.locType == "ship" ? vgap.getShip(draft.shipId) : null;
+			if (ship)
+				this.useShip(ship);
+			this.updateDialog();
+			vgap.map.draw();
 		},
 
 		setPickMode: function (mode) {
@@ -840,42 +941,73 @@ function wrapper() { // wrapper for injection
 					draft.torps = (best.ownerid == vgap.player.id && best.friendlycode != null) ? vgap.getMineLayTorps(best) : best.ammo;
 			}
 			else {
-				var estimate = this.estimateMaxTorps(best, draft.torpId);
+				var estimate = this.estimateTorps(best, draft.torpId);
 				if (estimate) {
-					draft.torps = estimate.torps;
-					draft.torpsNote = "Up to " + estimate.torps + " torps: " + best.mass + " kt seen, " + estimate.minMass + " kt hull and weapons" + (estimate.cargoLimited ? ", cargo full" : "");
+					if (draft.torpsMode != "min")
+						draft.torpsMode = "max";
+					draft.torps = draft.torpsMode == "min" ? estimate.min : estimate.max;
+					draft.torpsNote = this.describeTorpEstimate(best, estimate);
 				}
 			}
 			draft.isWeb = this.raceOf(draft.ownerId) == 7 && (draft.isWeb || best.mission == 8);
 		},
 
 		/**
-		 * Most torpedos a foreign ship can be carrying: its visible mass less the lightest ship its known loadout
-		 * allows (hull, any beams seen, and at least one launcher of the torpedo type since it must lay mines) and
-		 * 1 kt of fuel to lay with, no more than its cargo hold.
-		 * @return      {torps, minMass, cargoLimited} or null when the mass is not visible
+		 * Range of torpedos a foreign ship can be carrying, from its visible mass less 1 kt of fuel to lay with and
+		 * what its hull and weapons can weigh, no more than its cargo hold:
+		 * - max torps: the lightest ship its known loadout allows (hull, any beams seen, and at least one launcher of
+		 *   the torpedo type since it must lay mines)
+		 * - min torps: the heaviest ship it can be (beams not seen are a full set of the heaviest beam, launchers not
+		 *   seen fill every launcher slot, of the torpedo type since those are the torps it lays)
+		 * @return      {max, min, lightMass, heavyMass, cargoLimited} or null when the mass is not visible
 		 */
-		estimateMaxTorps: function (ship, torpId) {
+		estimateTorps: function (ship, torpId) {
 			var hull = vgap.getHull(ship.hullid);
 			if (!hull || !(ship.mass > 0))
 				return null;
 
-			var minMass = hull.mass;
+			var lightMass = hull.mass;
+			var heavyMass = hull.mass;
+
 			if (ship.beams > 0 && ship.beamid > 0) {
 				var beam = vgap.getBeam(ship.beamid);
-				if (beam)
-					minMass += beam.mass * ship.beams;
+				if (beam) {
+					lightMass += beam.mass * ship.beams;
+					heavyMass += beam.mass * ship.beams;
+				}
 			}
-			var launchers = ship.torps > 0 ? ship.torps : 1;
-			var launcher = vgap.getTorpedo(ship.torpedoid > 0 ? ship.torpedoid : torpId);
-			if (launcher)
-				minMass += launcher.mass * launchers;
+			else if (hull.beams > 0) {
+				var heaviestBeam = 0;
+				for (var i = 0; i < (vgap.beams || []).length; i++)
+					heaviestBeam = Math.max(heaviestBeam, vgap.beams[i].mass);
+				heavyMass += heaviestBeam * hull.beams;
+			}
 
-			var torps = Math.max(0, ship.mass - minMass - 1);
-			var cargoLimited = hull.cargo > 0 && torps > hull.cargo;
-			if (cargoLimited)
-				torps = hull.cargo;
-			return { torps: torps, minMass: minMass, cargoLimited: cargoLimited };
+			var launcher = vgap.getTorpedo(ship.torpedoid > 0 ? ship.torpedoid : torpId);
+			var launcherMass = launcher ? launcher.mass : 0;
+			lightMass += launcherMass * (ship.torps > 0 ? ship.torps : 1);
+			heavyMass += launcherMass * (ship.torps > 0 ? ship.torps : Math.max(1, hull.launchers || 0));
+
+			var cap = function (torps) {
+				torps = Math.max(0, torps);
+				return hull.cargo > 0 ? Math.min(torps, hull.cargo) : torps;
+			};
+			return {
+				max: cap(ship.mass - lightMass - 1),
+				min: cap(ship.mass - heavyMass - 1),
+				lightMass: lightMass,
+				heavyMass: heavyMass,
+				cargoLimited: hull.cargo > 0 && ship.mass - lightMass - 1 > hull.cargo
+			};
+		},
+
+		/**
+		 * Description of a torp estimate, covering both ends of the range
+		 */
+		describeTorpEstimate: function (ship, estimate) {
+			return "Torps " + (estimate.min == estimate.max ? estimate.max : estimate.min + " to " + estimate.max) + " from " + ship.mass + " kt seen" +
+				"<br/>Max torps: lightest hull and weapons " + estimate.lightMass + " kt" + (estimate.cargoLimited ? ", cargo full" : "") +
+				"<br/>Min torps: heaviest hull and weapons " + estimate.heavyMass + " kt";
 		},
 
 		/**
@@ -918,23 +1050,75 @@ function wrapper() { // wrapper for injection
 			}
 		},
 
+		/**
+		 * The predictions with the dialog's draft in them: in place of the prediction being edited, or added at the end
+		 * @return      {predictions, index of the draft}
+		 */
+		predictionsWithDraft: function () {
+			var list = this.predictions.slice();
+			if (this.editingIndex != null) {
+				list[this.editingIndex] = this.draft;
+				return { predictions: list, index: this.editingIndex };
+			}
+			list.push(this.draft);
+			return { predictions: list, index: list.length - 1 };
+		},
+
+		/**
+		 * Put the dialog back to its defaults, ready for a new laying
+		 */
+		resetDraft: function () {
+			this.draft = this.newDraft();
+			this.editingIndex = null;
+			this.setPickMode(null);
+			vgap.map.draw();
+		},
+
+		/**
+		 * Load a laid prediction into the dialog so it can be changed and updated
+		 */
+		editPrediction: function (index) {
+			var p = this.predictions[index];
+			if (!p)
+				return;
+			this.draft = $.extend({}, p);
+			this.editingIndex = index;
+			this.setPickMode(null);
+			vgap.map.draw();
+		},
+
+		/**
+		 * Lay the draft as a new prediction, or update the one being edited, then reset the dialog
+		 */
 		layPrediction: function () {
 			var draft = this.draft;
 			if (draft.x == null || draft.torps <= 0)
 				return;
-			this.predictions.push($.extend({}, draft));
-			this.updateDialog();
-			vgap.map.draw();
+			if (this.editingIndex != null && this.editingIndex < this.predictions.length)
+				this.predictions[this.editingIndex] = $.extend({}, draft);
+			else
+				this.predictions.push($.extend({}, draft));
+			this.savePredictions();
+			this.resetDraft();
 		},
 
 		removePrediction: function (index) {
 			this.predictions.splice(index, 1);
+			if (this.editingIndex === index) {
+				//the one being edited is gone: what is in the dialog becomes a new laying
+				this.editingIndex = null;
+			}
+			else if (this.editingIndex != null && this.editingIndex > index)
+				this.editingIndex--;
+			this.savePredictions();
 			this.updateDialog();
 			vgap.map.draw();
 		},
 
 		clearPredictions: function () {
 			this.predictions = [];
+			this.editingIndex = null;
+			this.savePredictions();
 			this.updateDialog();
 			vgap.map.draw();
 		},
@@ -1141,10 +1325,69 @@ function wrapper() { // wrapper for injection
 			for (var t = 0; t < touched.length; t++) {
 				var after = touched[t].after;
 				this.decayField(after);
+				touched[t].laidUnits = touched[t].units;
+				touched[t].finalUnits = after.units;
 				touched[t].finalRadius = after.radius;
 				touched[t].sweptUnits = after.sweptUnits;
 			}
 			return { fields: fields, results: results };
+		},
+
+		predictedFieldsCache: null,	//predicted fields for hover scans, reset on every map draw
+
+		/**
+		 * The fields the predictions lay into, after this turn's sweeping and decay, each once. Cached between map
+		 * draws since the hover scan asks on every mouse move; anything that changes them redraws the map.
+		 */
+		getPredictedFields: function () {
+			if (this.predictedFieldsCache)
+				return this.predictedFieldsCache;
+			var fields = [];
+			if (this.predictions.length > 0) {
+				var results = this.simulateLaying(this.predictions, true).results;
+				for (var i = 0; i < results.length; i++) {
+					var field = results[i].field;
+					if (fields.indexOf(field) < 0) {
+						field.joinedId = results[i].joined && field.id > 0 ? field.id : 0;
+						field.predictionCount = 0;
+						fields.push(field);
+					}
+					field.predictionCount++;
+				}
+			}
+			this.predictedFieldsCache = fields;
+			return fields;
+		},
+
+		/**
+		 * Hover scan panel for a predicted minefield, styled like NU's minefield panel but marked as predicted
+		 */
+		predictedFieldScan: function (field) {
+			var player = vgap.getPlayer(field.ownerid);
+			var race = vgap.getRace(player.raceid);
+			var cls = "EnemyItem";
+			var img = "https://mobile.planets.nu/img/game/minefield.png";
+			if (field.ownerid == vgap.player.id) {
+				cls = "MyItem";
+				img = "https://mobile.planets.nu/img/game/minefield2.png";
+			}
+			else if (vgap.allied(field.ownerid))
+				cls = "AllyItem";
+
+			var html = "<div class='ItemSelection " + cls + "' style='border: 1px dashed " + this.predictColor + ";'>";
+			html += "<img src='" + img + "'/>";
+			html += "<div class='ItemTitle' style='color: #FF6060'>PREDICTED" + (field.isweb ? " Web" : "") + " Minefield</div>";
+			html += "<div>Mines: " + field.finalUnits + " (" + field.laidUnits + " as laid)</div>";
+			html += "<div>Radius: " + field.finalRadius + " (" + field.laidRadius + " as laid)</div>";
+			if (field.sweptUnits > 0)
+				html += "<div>Swept: " + field.sweptUnits + "</div>";
+			if (vgap.minefieldDensity(field.finalUnits) > 1)
+				html += "<div>Density: " + vgap.minefieldDensity(field.finalUnits) + "</div>";
+			html += "<div>" + (field.joinedId ? "Joins minefield " + field.joinedId : "New field") + (field.predictionCount > 1 ? ", " + field.predictionCount + " layings" : "") + "</div>";
+			html += "<div>" + (race ? race.adjective : "?") + " (" + player.username + ")</div>";
+			html += "<div style='color: #AAAAAA'>After this turn's sweeping and decay</div>";
+			html += "</div>";
+			return html;
 		},
 
 		getHatchPattern: function (ctx) {
@@ -1170,6 +1413,140 @@ function wrapper() { // wrapper for injection
 			pctx.stroke();
 			this.hatchPattern = ctx.createPattern(canvas, "repeat");
 			return this.hatchPattern;
+		},
+
+		/**
+		 * Walk a ship's path a light year at a time the way NU's mineDistance does, calling visit(x, y) for every
+		 * light year travelled
+		 */
+		walkPath: function (x1, y1, x2, y2, visit) {
+			var dx = x2 - x1;
+			var dy = y2 - y1;
+			var xMajor = Math.abs(dx) > Math.abs(dy);
+			var majorDir = xMajor ? Math.abs(dx) : Math.abs(dy);
+			var minorDir = majorDir == 0 ? 0 : Math.floor(majorDir * ((xMajor ? Math.abs(dy) : Math.abs(dx)) / majorDir) + 0.5);
+			var moveChecked = 0;
+			for (var majorMoved = 1; majorMoved <= majorDir; majorMoved++) {
+				var minorMoved = Math.floor(majorMoved * (minorDir / majorDir) + 0.5);
+				var xMove = xMajor ? majorMoved : minorMoved;
+				var yMove = xMajor ? minorMoved : majorMoved;
+				var xLoc = dx > 0 ? x1 + xMove : x1 - xMove;
+				var yLoc = dy > 0 ? y1 + yMove : y1 - yMove;
+				var totalMoved = Math.floor(this.distance(x1, y1, xLoc, yLoc));
+				while (totalMoved - moveChecked > 0) {
+					moveChecked++;
+					visit(xLoc, yLoc);
+				}
+			}
+		},
+
+		/**
+		 * Light years a ship's path runs through the predicted enemy minefields (at their size after this turn's
+		 * sweeping and decay, since ships move after both), and through those plus the current enemy minefields
+		 * the predictions leave alone
+		 * @return      {regular, web, totalRegular, totalWeb} or null when no predicted enemy field is involved
+		 */
+		predictedMineDistance: function (ship) {
+			if (this.predictions.length == 0 || (ship.x == ship.targetx && ship.y == ship.targety))
+				return null;
+			var hostile = function (ownerId) { return ownerId != vgap.player.id && !vgap.allied(ownerId); };
+
+			var results = this.simulateLaying(this.predictions, true).results;
+			var predicted = [];
+			var replacedIds = [];
+			for (var i = 0; i < results.length; i++) {
+				var field = results[i].field;
+				if (field.id > 0 && replacedIds.indexOf(field.id) < 0)
+					replacedIds.push(field.id);
+				if (hostile(field.ownerid) && field.finalRadius > 0 && predicted.indexOf(field) < 0)
+					predicted.push(field);
+			}
+			if (predicted.length == 0)
+				return null;
+
+			//current enemy fields the predictions do not change (NU only checks the originals, id > 0)
+			var current = vgap.minefields.filter(function (mf) {
+				return mf.id > 0 && hostile(mf.ownerid) && replacedIds.indexOf(mf.id) < 0;
+			});
+
+			var plugin = this;
+			var dist = { regular: 0, web: 0, totalRegular: 0, totalWeb: 0 };
+			this.walkPath(ship.x, ship.y, ship.targetx, ship.targety, function (x, y) {
+				for (var i = 0; i < predicted.length; i++) {
+					if (plugin.distance(x, y, predicted[i].x, predicted[i].y) <= predicted[i].finalRadius) {
+						if (predicted[i].isweb)
+							dist.web++;
+						else
+							dist.regular++;
+					}
+				}
+				for (var i = 0; i < current.length; i++) {
+					if (plugin.distance(x, y, current[i].x, current[i].y) <= current[i].radius) {
+						if (current[i].isweb)
+							dist.totalWeb++;
+						else
+							dist.totalRegular++;
+					}
+				}
+			});
+			dist.totalRegular += dist.regular;
+			dist.totalWeb += dist.web;
+			return (dist.regular > 0 || dist.web > 0) ? dist : null;
+		},
+
+		/**
+		 * Warnings, like NU's minefield warnings, for a ship travelling through predicted enemy minefields
+		 */
+		getPredictedMineWarnings: function (ship) {
+			var warnings = [];
+			if (vgap.isHyping && vgap.isHyping(ship))
+				return warnings;
+			var dist = this.predictedMineDistance(ship);
+			if (!dist)
+				return warnings;
+
+			var raceid = this.raceOf(ship.ownerid);
+			var hull = vgap.getHull(ship.hullid);
+			var mass = hull.mass;
+			if (raceid == 12)
+				mass += Math.floor(ship.clans / hull.cargo * hull.mass);
+			var damageText = function (damage) {
+				var text = "<br/>Minehit damage: " + damage;
+				if (raceid != 12 && (damage < 100 || (raceid == 2 && damage <= 150)))
+					text += "&nbsp;&nbsp;(" + (damage * 5) + " supplies to repair)";
+				return text;
+			};
+			var pct = function (p) { return (p * 100).toFixed(2) + "%"; };
+
+			if (dist.regular > 0) {
+				var hitprob = 0.01;
+				if (ship.mission == 9 || (vgap.player.raceid == 3 && (ship.mission == 8 || ship.mission == 20) && hull.cancloak) && ship.damage == 0)
+					hitprob = 0.005;
+				var after = hitprob == 0.005 ? 0.01 : hitprob;
+				var prob = vgap.mineHitProbability(dist.regular, hitprob, after);
+				var message = "Ship is travelling through " + dist.regular + "ly of PREDICTED enemy minefields. Minehit probability: " + pct(prob[1]) +
+					", 2 or more = " + pct(prob[2]) + ", 3 or more = " + pct(prob[3]) + ", 4 or more = " + pct(prob[4]) + ", 5 or more = " + pct(prob[5]);
+				if (dist.totalRegular > dist.regular) {
+					var total = vgap.mineHitProbability(dist.totalRegular, hitprob, after);
+					message += "<br/>With the current enemy minefields: " + dist.totalRegular + "ly, minehit probability " + pct(total[1]) + ", 2 or more = " + pct(total[2]);
+				}
+				warnings.push({
+					shortmessage: "Predicted minehit probability: " + Math.round(prob[1] * 100) + "%",
+					message: message + damageText(Math.round(10000 / (mass + 1)))
+				});
+			}
+
+			if (dist.web > 0) {
+				var webProb = vgap.mineHitProbability(dist.web, 0.05, 0);
+				var webMessage = "Ship is travelling through " + dist.web + "ly of PREDICTED enemy WEB minefields! Minehit probability: " + pct(webProb[1]);
+				if (dist.totalWeb > dist.web)
+					webMessage += "<br/>With the current enemy web minefields: " + dist.totalWeb + "ly, minehit probability " + pct(vgap.mineHitProbability(dist.totalWeb, 0.05, 0)[1]);
+				warnings.push({
+					shortmessage: "Predicted web minehit probability: " + Math.round(webProb[1] * 100) + "%",
+					message: webMessage + damageText(Math.round(1000 / (mass + 1)))
+				});
+			}
+			return warnings;
 		},
 
 		underlayDrawn: true,	//set false when a map draw starts, true once the predictions are drawn in that draw
@@ -1206,7 +1583,8 @@ function wrapper() { // wrapper for injection
 				ctx = map.ctx;
 			ctx.save();
 
-			if (this.predictions.length > 0) {
+			//Hide Minefields hides the predicted fields too (the pending laying's crosshair stays so the dialog is usable)
+			if (this.predictions.length > 0 && !this.hideMinefields) {
 				var results = this.simulateLaying(this.predictions, true).results;
 				var drawn = [];
 				for (var i = 0; i < results.length; i++) {
@@ -1257,8 +1635,9 @@ function wrapper() { // wrapper for injection
 				ctx.lineTo(px, py + 8);
 				ctx.stroke();
 
-				if (draft.torps > 0) {
-					var o = this.simulateLaying(this.predictions.concat([draft]), true).results[this.predictions.length];
+				if (draft.torps > 0 && !this.hideMinefields) {
+					var withDraft = this.predictionsWithDraft();
+					var o = this.simulateLaying(withDraft.predictions, true).results[withDraft.index];
 					ctx.lineWidth = 1;
 					ctx.setLineDash([2, 3]);
 					ctx.strokeStyle = colorToRGBA(this.predictColor, 0.8);
@@ -1300,6 +1679,7 @@ function wrapper() { // wrapper for injection
 	vgapMap.prototype.draw = function () {
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		plugin.underlayDrawn = false;
+		plugin.predictedFieldsCache = null;
 		try {
 			return plugin.oldMapDraw.apply(this, arguments);
 		} finally {
@@ -1319,6 +1699,96 @@ function wrapper() { // wrapper for injection
 			return original.apply(this, arguments);
 		};
 	});
+
+
+	vgap.plugins["mineLayeringPlugin"].oldGetWarningsShip = vgaPlanets.prototype.getWarningsShip;
+
+	/**
+	 * Overload the ship warnings to add the odds of hitting mines in the predicted minefields
+	 */
+	vgaPlanets.prototype.getWarningsShip = function (ship) {
+		var plugin = vgap.plugins["mineLayeringPlugin"];
+		var warnings = plugin.oldGetWarningsShip.apply(this, arguments);
+		try {
+			var extra = plugin.getPredictedMineWarnings(ship);
+			if (extra.length > 0) {
+				//keep them next to NU's own minefield warnings, which come first apart from death path and radiation
+				var at = 0;
+				while (at < warnings.length && /minefield|death|radiation|ergosphere/i.test(warnings[at].message))
+					at++;
+				warnings.splice.apply(warnings, [at, 0].concat(extra));
+			}
+		} catch (err) {
+			console.log("MineLayering plugin: predicted minefield warning failed. " + err);
+		}
+		return warnings;
+	};
+
+
+	vgap.plugins["mineLayeringPlugin"].oldMinefieldsAt = vgaPlanets.prototype.minefieldsAt;
+
+	/**
+	 * Overload minefieldsAt, which the hover scans use to list the minefields under the mouse, to add the predicted
+	 * fields there (not while editing a level, where it is used for hit testing, or while minefields are hidden)
+	 */
+	vgaPlanets.prototype.minefieldsAt = function (x, y) {
+		var plugin = vgap.plugins["mineLayeringPlugin"];
+		var found = plugin.oldMinefieldsAt.apply(this, arguments);
+		if (vgap.editmode || plugin.hideMinefields || plugin.predictions.length == 0)
+			return found;
+		try {
+			var predicted = plugin.getPredictedFields();
+			for (var i = 0; i < predicted.length; i++) {
+				var field = predicted[i];
+				if (field.finalRadius > 0 && plugin.distance(field.x, field.y, x, y) <= field.finalRadius)
+					found.push({ isPredicted: true, field: field, id: 0, ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, units: field.finalUnits, radius: field.finalRadius });
+			}
+		} catch (err) {
+			console.log("MineLayering plugin: predicted minefield scan failed. " + err);
+		}
+		return found;
+	};
+
+	vgap.plugins["mineLayeringPlugin"].oldMinefieldScan = sharedContent.prototype.minefieldScan;
+
+	/**
+	 * Overload the minefield scan panel to show predicted fields as clearly predicted
+	 */
+	sharedContent.prototype.minefieldScan = function (minefield) {
+		var plugin = vgap.plugins["mineLayeringPlugin"];
+		if (minefield && minefield.isPredicted)
+			return plugin.predictedFieldScan(minefield.field);
+		return plugin.oldMinefieldScan.apply(this, arguments);
+	};
+
+
+	/**
+	 * Clicking another map tool button closes the prediction dialog. NU's buttons stop their clicks from bubbling,
+	 * so this listens in the capture phase. Hide Minefields (often used alongside predictions), menu Back buttons and
+	 * the predict button itself leave it open.
+	 */
+	document.addEventListener("click", function (e) {
+		if (!$("#MinePredictTool").length)
+			return;
+		var button = $(e.target).closest(".mapbutton");
+		if (button.length && !button.is(".minepredictmenu, .minehidemenu, .MapToolsBack")) {
+			vgap.plugins["mineLayeringPlugin"].dismissPredictDialog();
+			//redraw so the pending laying's crosshair and outline go too
+			if (vgap.map && vgap.map.ctx)
+				vgap.map.draw();
+		}
+	}, true);
+
+
+	vgap.plugins["mineLayeringPlugin"].oldExit = vgaPlanets.prototype.exit;
+
+	/**
+	 * Overload exit so leaving the game for the main menu closes the prediction dialog
+	 */
+	vgaPlanets.prototype.exit = function () {
+		vgap.plugins["mineLayeringPlugin"].dismissPredictDialog();
+		return vgap.plugins["mineLayeringPlugin"].oldExit.apply(this, arguments);
+	};
 
 
 	vgap.plugins["mineLayeringPlugin"].oldClick = vgapMap.prototype.click;
