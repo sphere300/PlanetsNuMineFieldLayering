@@ -43,6 +43,13 @@ Your ships whose path crosses a predicted enemy field get a warning like NU's mi
 hitting mines in the predicted fields (ships move after laying, sweeping and decay, so the final field size counts)
 and the combined odds together with the current enemy fields the predictions leave unchanged.
 
+Laying estimate:
+The hover panel of a minefield that grew (or appeared) last turn shows how many mines were laid into it and the
+torpedo types and counts that lay exactly that many from one ship. It works back from the field's size now: undo
+decay, add back what your and allied (sharing updates) ships on a mine sweep mission and your sweeping starbases
+swept, then take off the field's size last turn. Ships sweep before moving, so their positions from when last turn
+was loaded are used. This needs last turn to have been loaded with the plugin, so the sizes and positions are known.
+
 Change log:
 1.0    Initial release [2026-10-18]
 1.1    Mine laying prediction [2026-11-18]
@@ -640,7 +647,15 @@ function wrapper() { // wrapper for injection
 					if (mf.id > 0)
 						fields[mf.id] = [mf.units, mf.infoturn];
 				}
-				game[vgap.settings.turn] = { saved: Date.now(), fields: fields };
+				//where your and allied (sharing updates) ships start the turn: sweeping happens before movement, so
+				//next turn's laying estimate sweeps from these positions
+				var ships = {};
+				for (var i = 0; i < (vgap.ships || []).length; i++) {
+					var s = vgap.ships[i];
+					if (s.id > 0 && (s.ownerid == vgap.player.id || s.allyupdate))
+						ships[s.id] = [s.x, s.y];
+				}
+				game[vgap.settings.turn] = { saved: Date.now(), fields: fields, ships: ships };
 				var turns = Object.keys(game).map(Number).sort(function (a, b) { return b - a; });
 				for (var t = this.historyTurns; t < turns.length; t++)
 					delete game[turns[t]];
@@ -658,11 +673,17 @@ function wrapper() { // wrapper for injection
 		 * How a minefield's mines changed since the last recorded turn before the one shown
 		 * @return      {delta, sinceTurn} / {isNew, sinceTurn} / {stale} or null when no earlier turn is recorded
 		 */
+		historyGame: function () {
+			var turn = vgap.settings.turn;
+			var gameId = vgap.game.id;
+			if (!this.fieldHistoryCache || this.fieldHistoryCache.turn != turn || this.fieldHistoryCache.gameId != gameId)
+				this.fieldHistoryCache = { turn: turn, gameId: gameId, game: this.readFieldHistory()[gameId] || {}, laying: {} };
+			return this.fieldHistoryCache.game;
+		},
+
 		fieldChange: function (id, units, infoturn) {
 			var turn = vgap.settings.turn;
-			if (!this.fieldHistoryCache || this.fieldHistoryCache.turn != turn)
-				this.fieldHistoryCache = { turn: turn, game: this.readFieldHistory()[vgap.game.id] || {} };
-			var game = this.fieldHistoryCache.game;
+			var game = this.historyGame();
 			var prevTurn = null;
 			for (var t in game) {
 				t = Number(t);
@@ -704,6 +725,198 @@ function wrapper() { // wrapper for injection
 				return "";
 			var change = this.fieldChange(minefield.id, minefield.units, minefield.ownerid == vgap.player.id ? null : minefield.infoturn);
 			return change ? this.describeChange("Last turn", change) : "";
+		},
+
+		/**
+		 * Sweepers whose orders are visible (yours and allies sharing updates) that swept during last turn's host run:
+		 * those on a mine sweep mission now, at the position recorded when last turn was loaded (sweeping comes before
+		 * movement), and your starbases on the sweep mission
+		 * @return      {sweepers: [{ownerId, x, y, beams, beamId, fighters}], approximate: true when a position was not recorded}
+		 */
+		getLastTurnSweepers: function (lastShips) {
+			var sweepers = [];
+			for (var i = 0; i < vgap.ships.length; i++) {
+				var s = vgap.ships[i];
+				if (s.id <= 0 || s.mission != 1 || !(s.ownerid == vgap.player.id || s.allyupdate))
+					continue;
+				var raceId = this.raceOf(s.ownerid);
+				var hull = vgap.getHull(s.hullid);
+				var beams = s.beams, beamId = s.beamid, fighters = 0;
+				if (raceId == 12 && hull)	//horwasp beams
+					beamId = Math.floor((s.clans / hull.cargo) * 9) + 1;
+				if (raceId == 11 && s.bays > 0)
+					fighters = s.ammo;
+				if (!(beams > 0) && !(fighters > 0))
+					continue;
+				var pos = lastShips && lastShips[s.id];
+				var guessed = false;
+				if (!pos) {
+					//a ship missing from a recorded turn was not there (built or captured since), so it did not sweep;
+					//only when last turn's positions were never recorded is its current position used instead
+					if (lastShips)
+						continue;
+					pos = [s.x, s.y];
+					guessed = true;
+				}
+				sweepers.push({ ownerId: s.ownerid, x: pos[0], y: pos[1], beams: beams, beamId: beamId, fighters: fighters, guessed: guessed });
+			}
+
+			var starbases = vgap.mystarbases || [];
+			for (var i = 0; i < starbases.length; i++) {
+				var sb = starbases[i];
+				if (sb.mission != 11)
+					continue;
+				var planet = vgap.getPlanet(sb.planetid);
+				var sbBeams = Math.min(10, Math.round(Math.sqrt((planet.defense + sb.defense) / 3)));
+				var sbFighters = this.hasAdvantage(planet.ownerid, 41) ? sb.fighters : 0;
+				sweepers.push({ ownerId: planet.ownerid, x: planet.x, y: planet.y, beams: sbBeams, beamId: sb.beamtechlevel, fighters: sbFighters });
+			}
+			return { sweepers: sweepers };
+		},
+
+		/**
+		 * The field's mines before last turn's decay: every size that decays to what is seen now
+		 */
+		undecay: function (mf) {
+			var plugin = this;
+			var decayed = function (u) {
+				var f = { x: mf.x, y: mf.y, units: u, radius: vgap.minefieldRadius(u) };
+				plugin.decayField(f);
+				return f.units;
+			};
+			var target = mf.units;
+			var lo = target, hi = target * 3 + 10;
+			while (lo < hi) {
+				var mid = Math.floor((lo + hi) / 2);
+				if (decayed(mid) >= target)
+					hi = mid;
+				else
+					lo = mid + 1;
+			}
+			var sizes = [];
+			for (var u = lo; u < lo + 50 && decayed(u) == target; u++)
+				sizes.push(u);
+			return sizes.length ? sizes : [lo];
+		},
+
+		/**
+		 * The field's mines before last turn's sweeping, given what was left after it
+		 * @return      {units, swept, guessed: true when a sweeper at a guessed position swept the field}
+		 */
+		unsweep: function (mf, target, sweepers) {
+			var units = target;
+			var guessed = false;
+			for (var k = 0; k < 30; k++) {
+				var f = { ownerid: mf.ownerid, x: mf.x, y: mf.y, isweb: !!mf.isweb, ishidden: !!mf.ishidden, units: units, radius: vgap.minefieldRadius(units), sweptUnits: 0 };
+				guessed = false;
+				for (var s = 0; s < sweepers.length; s++) {
+					var before = f.units;
+					this.sweepField(f, sweepers[s]);
+					if (sweepers[s].guessed && f.units < before)
+						guessed = true;
+				}
+				if (f.units == target)
+					break;
+				units += target - f.units;
+			}
+			return { units: units, swept: units - target, guessed: guessed };
+		},
+
+		/**
+		 * Work back from a field's size now to the mines laid into it last turn, undoing decay and the sweeping of the
+		 * visible sweepers, then find the torpedo types and counts that lay exactly that many mines
+		 * @return      {mines, swept, approximate, candidates: [{torp, torps}]} or null when no recent laying is seen
+		 */
+		estimateLaying: function (mf) {
+			var turn = vgap.settings.turn;
+			var game = this.historyGame();
+			var cache = this.fieldHistoryCache.laying;
+			var cacheKey = mf.id + ":" + mf.units;
+			if (cacheKey in cache)
+				return cache[cacheKey];
+			cache[cacheKey] = null;
+
+			var last = game[turn - 1];
+			if (!last || !last.fields || !(mf.units > 0))
+				return null;
+			var foreign = mf.ownerid != vgap.player.id;
+			if (foreign && mf.infoturn != null && mf.infoturn < turn)
+				return null;	//not scanned this turn
+			var prev = last.fields[mf.id];
+			var prevUnits = 0;
+			if (prev) {
+				if (foreign && prev[1] != null && prev[1] < turn - 1)
+					return null;	//its size last turn is not known
+				prevUnits = prev[0];
+			}
+
+			var past = this.getLastTurnSweepers(last.ships);
+			var laid = [];
+			var swept = 0;
+			var approximate = false;
+			var sizes = this.undecay(mf);
+			for (var i = 0; i < sizes.length; i++) {
+				var before = this.unsweep(mf, sizes[i], past.sweepers);
+				var mines = before.units - prevUnits;
+				if (mines > 0 && laid.indexOf(mines) < 0)
+					laid.push(mines);
+				swept = Math.max(swept, before.swept);
+				approximate = approximate || before.guessed;
+			}
+			if (laid.length == 0)
+				return null;
+
+			//a single ship can carry no more torps than the biggest cargo hold
+			var maxCargo = 0;
+			for (var i = 0; i < (vgap.hulls || []).length; i++)
+				maxCargo = Math.max(maxCargo, vgap.hulls[i].cargo || 0);
+			var factor = this.raceOf(mf.ownerid) == 9 ? 4 : 1;	//robots lay 4 times more
+			var candidates = [];
+			var torpedos = vgap.torpedos.slice().sort(function (a, b) { return b.id - a.id; });
+			for (var t = 0; t < torpedos.length; t++) {
+				var perTorp = vgap.mineUnitsPerTorp(torpedos[t].id) * factor;
+				for (var i = 0; i < laid.length; i++) {
+					var torps = laid[i] / perTorp;
+					if (torps == Math.floor(torps) && (!maxCargo || torps <= maxCargo)) {
+						candidates.push({ torp: torpedos[t], torps: torps, exact: true });
+						break;
+					}
+				}
+			}
+			//nothing matches exactly (more than one ship, or sweeping not seen): nearest counts for the best torps
+			if (candidates.length == 0) {
+				for (var t = 0; t < torpedos.length && candidates.length < 1; t++) {
+					var perTorp = vgap.mineUnitsPerTorp(torpedos[t].id) * factor;
+					var torps = Math.round(laid[0] / perTorp);
+					if (torps > 0)
+						candidates.push({ torp: torpedos[t], torps: torps, exact: false });
+				}
+			}
+
+			laid.sort(function (a, b) { return a - b; });
+			cache[cacheKey] = { mines: laid, swept: swept, approximate: approximate, candidates: candidates, isNew: !prev };
+			return cache[cacheKey];
+		},
+
+		/**
+		 * Lines for NU's hover panel of a real minefield laid into last turn: the mines laid and the likely torpedos
+		 */
+		layingLine: function (minefield) {
+			if (!(minefield.id > 0) || !vgap.game || !vgap.settings)
+				return "";
+			var est = this.estimateLaying(minefield);
+			if (!est)
+				return "";
+			var mines = est.mines.length > 1 ? est.mines[0] + "-" + est.mines[est.mines.length - 1] : est.mines[0];
+			var html = "<div style='color: #FFC060'>Laid last turn: " + mines + " mines" + (est.swept > 0 ? " (" + est.swept + " swept added back)" : "") + "</div>";
+			//the most likely is the highest tech torp that matches: the more mines per torp, the less likely an exact
+			//match is by chance (candidates are highest tech first)
+			var best = est.candidates[0];
+			if (best)
+				html += "<div style='color: #FFC060'>Likely torps (one ship): " + (best.exact ? "" : "~") + best.torps + " x " + best.torp.name + "</div>";
+			if (est.approximate)
+				html += "<div style='color: #AAAAAA'>Sweeper positions last turn not recorded, current positions used</div>";
+			return html;
 		},
 
 		togglePredictDialog: function () {
@@ -1990,7 +2203,7 @@ function wrapper() { // wrapper for injection
 		var html = plugin.oldMinefieldScan.apply(this, arguments);
 		try {
 			//add how the field changed last turn, inside the panel's closing tag
-			var line = plugin.fieldChangeLine(minefield);
+			var line = plugin.fieldChangeLine(minefield) + plugin.layingLine(minefield);
 			var end = html.lastIndexOf("</div>");
 			if (line && end >= 0)
 				html = html.substring(0, end) + line + html.substring(end);
