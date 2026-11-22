@@ -37,7 +37,8 @@ swept from 5 ly outside, Colonial fighters sweep 20 units each within 100 ly unl
 immunity, ion storms block beam sweeping, allies with safe passage do not sweep) and decay (5%, 15% touching a nebula).
 The dashed red ring is the field as laid, before sweeping and decay. Predictions also feed the Mine Layering overlay.
 Sweeping is predicted from ships whose missions you can see (your own and allies sharing updates) and your starbases.
-Enemy missions are hidden, so you can choose to assume every other visible ship with beams sweeps (worst case).
+Other players' missions are hidden, so you can choose to assume that allied ships sweep, and pick races whose ships
+are all assumed to sweep (unseen beams count as the best beam, so this is a worst case for the field).
 Your ships whose path crosses a predicted enemy field get a warning like NU's minefield warning, with the odds of
 hitting mines in the predicted fields (ships move after laying, sweeping and decay, so the final field size counts)
 and the combined odds together with the current enemy fields the predictions leave unchanged.
@@ -257,6 +258,7 @@ function wrapper() { // wrapper for injection
 		 * @return      list of {x, y, radius, type}
 		 */
 		getNextTurnMinefields: function () {
+			this.checkTurn();
 			//include the mine laying predicted with the Predict Mine Laying tool
 			var predicted = this.simulateLaying(this.predictions).fields;
 
@@ -434,7 +436,8 @@ function wrapper() { // wrapper for injection
 		draft: null,		//the laying being set up in the dialog, same shape as a prediction
 		editingIndex: null,	//index of the prediction loaded into the dialog for updating, null when adding a new one
 		pickMode: null,		//"ship" or "square" while waiting for a click on the map
-		assumeEnemySweep: false,	//treat every other visible ship with beams as mine sweeping
+		assumeAlliedSweep: false,	//treat allied players' ships with beams as mine sweeping
+		sweepPlayers: {},	//player ids whose ships with beams are all treated as mine sweeping
 		predictColor: "#FF2020",
 		hatchPattern: null,
 		shipPickPixels: 16,	//how close to a ship (in screen pixels) a click must be to pick it
@@ -465,7 +468,12 @@ function wrapper() { // wrapper for injection
 				"#MinePredictTool .mpt-edit { cursor: pointer; }" +
 				"#MinePredictTool .mpt-edit:hover { color: #FFFF80; }" +
 				"#MinePredictTool .mpt-item.mpt-editing { background: rgba(255,32,32,0.25); }" +
-				"#MinePredictTool .mpt-cancel { display: none; }";
+				"#MinePredictTool .mpt-cancel { display: none; }" +
+				"#MinePredictTool .mpt-sweepdrop { position: relative; flex: 1; min-width: 0; }" +
+				"#MinePredictTool .mpt-sweepbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #222222; border-color: #555555; padding: 1px 4px; }" +
+				"#MinePredictTool .mpt-sweeplist { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 1; max-height: 180px; overflow-y: auto; background: #111111; border: 1px solid #555555; padding: 2px 4px; }" +
+				"#MinePredictTool .mpt-sweeplist label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: #DDDDDD; padding: 1px 0; }" +
+				"#MinePredictTool .mpt-sweeplist label:hover { background: #333333; }";
 			head.appendChild(css);
 		},
 
@@ -474,19 +482,43 @@ function wrapper() { // wrapper for injection
 		 * different turn is viewed) the current turn's predictions and dialog setup are put away and those of the
 		 * loaded turn, if any, are brought back.
 		 */
+		/**
+		 * "game:turn" of the turn on screen
+		 */
+		turnKey: function () {
+			return (vgap.game ? vgap.game.id : "") + ":" + (vgap.settings ? vgap.settings.turn : "");
+		},
+
+		/**
+		 * Only the predictions made for this turn: each one carries the turn it was laid in, so predictions from another
+		 * turn can never be shown, whatever list they ended up in (older saves without the tag are trusted to their key)
+		 */
+		forTurn: function (predictions, key) {
+			return (predictions || []).filter(function (p) { return p && (p.turnKey == null || p.turnKey == key); });
+		},
+
 		checkTurn: function () {
-			var key = (vgap.game ? vgap.game.id : "") + ":" + (vgap.settings ? vgap.settings.turn : "");
+			var key = this.turnKey();
 			if (this.predictionsTurn == key)
 				return;
+
+			//the assumed sweepers apply to every turn of a game, so they only change with the game
+			var gameId = vgap.game ? vgap.game.id : null;
+			if (this.sweepGame !== gameId) {
+				this.sweepGame = gameId;
+				this.loadSweepSettings();
+			}
 
 			if (this.predictionsTurn != null)
 				this.turnPredictions[this.predictionsTurn] = { predictions: this.predictions, draft: this.draft };
 			var stored = this.turnPredictions[key];
-			this.predictionsTurn = key;
-			this.predictedFieldsCache = null;
-			this.predictions = stored ? stored.predictions : this.loadSavedPredictions(key);
+			this.predictions = this.forTurn(stored ? stored.predictions : this.loadSavedPredictions(key), key);
 			this.draft = stored ? stored.draft : null;
 			this.editingIndex = null;
+			this.predictionsTurn = key;
+			this.predictedFieldsCache = null;
+			this.spanCache = null;
+			this.recordFieldHistory();
 
 			this.pickMode = null;
 			$("body").css("cursor", "");
@@ -526,8 +558,9 @@ function wrapper() { // wrapper for injection
 				return;
 			try {
 				var all = this.readSavedPredictions();
-				if (this.predictions.length > 0)
-					all[this.predictionsTurn] = { saved: Date.now(), predictions: this.predictions };
+				var predictions = this.forTurn(this.predictions, this.predictionsTurn);
+				if (predictions.length > 0)
+					all[this.predictionsTurn] = { saved: Date.now(), predictions: predictions };
 				else
 					delete all[this.predictionsTurn];
 				var cutoff = Date.now() - this.storageDays * 24 * 60 * 60 * 1000;
@@ -539,6 +572,138 @@ function wrapper() { // wrapper for injection
 			} catch (err) {
 				console.log("MineLayering plugin: could not save predictions. " + err);
 			}
+		},
+
+		sweepKey: "mineLayeringPlugin.sweeping",	//localStorage item: {game: {allied, players: {id: true}}}
+		sweepGame: undefined,	//game the assumed sweepers were loaded for
+
+		/**
+		 * Bring back this game's assumed sweepers (allied ships and chosen races)
+		 */
+		loadSweepSettings: function () {
+			this.assumeAlliedSweep = false;
+			this.sweepPlayers = {};
+			if (this.sweepGame == null)
+				return;
+			try {
+				var all = JSON.parse(window.localStorage.getItem(this.sweepKey) || "{}");
+				var entry = all && all[this.sweepGame];
+				if (entry) {
+					this.assumeAlliedSweep = !!entry.allied;
+					this.sweepPlayers = (entry.players && typeof entry.players == "object") ? entry.players : {};
+				}
+			} catch (err) {
+			}
+		},
+
+		saveSweepSettings: function () {
+			if (this.sweepGame == null)
+				return;
+			try {
+				var all = JSON.parse(window.localStorage.getItem(this.sweepKey) || "{}");
+				if (!all || typeof all != "object")
+					all = {};
+				if (this.assumeAlliedSweep || Object.keys(this.sweepPlayers).length > 0)
+					all[this.sweepGame] = { allied: this.assumeAlliedSweep, players: this.sweepPlayers };
+				else
+					delete all[this.sweepGame];
+				window.localStorage.setItem(this.sweepKey, JSON.stringify(all));
+			} catch (err) {
+				console.log("MineLayering plugin: could not save the assumed sweepers. " + err);
+			}
+		},
+
+		historyKey: "mineLayeringPlugin.fieldHistory",	//localStorage item: {game: {turn: {saved, fields: {id: [units, infoturn]}}}}
+		historyTurns: 6,	//turns of minefield sizes kept per game
+
+		readFieldHistory: function () {
+			try {
+				var all = JSON.parse(window.localStorage.getItem(this.historyKey) || "{}");
+				return (all && typeof all == "object") ? all : {};
+			} catch (err) {
+				return {};
+			}
+		},
+
+		/**
+		 * NU only has each minefield's current size, so record the sizes of every turn loaded to show how fields changed
+		 */
+		recordFieldHistory: function () {
+			if (!vgap.game || !vgap.settings || !vgap.minefields)
+				return;
+			try {
+				var all = this.readFieldHistory();
+				var game = all[vgap.game.id] || {};
+				var fields = {};
+				for (var i = 0; i < vgap.minefields.length; i++) {
+					var mf = vgap.minefields[i];
+					if (mf.id > 0)
+						fields[mf.id] = [mf.units, mf.infoturn];
+				}
+				game[vgap.settings.turn] = { saved: Date.now(), fields: fields };
+				var turns = Object.keys(game).map(Number).sort(function (a, b) { return b - a; });
+				for (var t = this.historyTurns; t < turns.length; t++)
+					delete game[turns[t]];
+				all[vgap.game.id] = game;
+				window.localStorage.setItem(this.historyKey, JSON.stringify(all));
+				this.fieldHistoryCache = null;
+			} catch (err) {
+				console.log("MineLayering plugin: could not record minefield sizes. " + err);
+			}
+		},
+
+		fieldHistoryCache: null,
+
+		/**
+		 * How a minefield's mines changed since the last recorded turn before the one shown
+		 * @return      {delta, sinceTurn} / {isNew, sinceTurn} / {stale} or null when no earlier turn is recorded
+		 */
+		fieldChange: function (id, units, infoturn) {
+			var turn = vgap.settings.turn;
+			if (!this.fieldHistoryCache || this.fieldHistoryCache.turn != turn)
+				this.fieldHistoryCache = { turn: turn, game: this.readFieldHistory()[vgap.game.id] || {} };
+			var game = this.fieldHistoryCache.game;
+			var prevTurn = null;
+			for (var t in game) {
+				t = Number(t);
+				if (t < turn && (prevTurn == null || t > prevTurn))
+					prevTurn = t;
+			}
+			if (prevTurn == null)
+				return null;
+			if (infoturn != null && infoturn < turn)
+				return { stale: true, infoturn: infoturn };
+			var prev = game[prevTurn].fields[id];
+			if (!prev)
+				return { isNew: true, sinceTurn: prevTurn };
+			return { delta: units - prev[0], sinceTurn: prevTurn };
+		},
+
+		/**
+		 * One line describing a change in mines, coloured green for growth and red for loss
+		 */
+		describeChange: function (label, change) {
+			var turn = vgap.settings.turn;
+			var since = change.sinceTurn != null && change.sinceTurn < turn - 1 ? " (since turn " + change.sinceTurn + ")" : "";
+			if (change.stale)
+				return "<div style='color: #AAAAAA'>" + label + ": not scanned this turn</div>";
+			if (change.isNew)
+				return "<div style='color: #80FF80'>" + label + ": new field" + since + "</div>";
+			if (change.delta == 0)
+				return "<div style='color: #AAAAAA'>" + label + ": no change" + since + "</div>";
+			var up = change.delta > 0;
+			return "<div style='color: " + (up ? "#80FF80" : "#FF8080") + "'>" + label + ": " + (up ? "increased " : "decreased ") +
+				Math.abs(change.delta) + " mines" + since + "</div>";
+		},
+
+		/**
+		 * Last turn's change line for NU's hover panel of a real minefield
+		 */
+		fieldChangeLine: function (minefield) {
+			if (!(minefield.id > 0) || !vgap.game || !vgap.settings)
+				return "";
+			var change = this.fieldChange(minefield.id, minefield.units, minefield.ownerid == vgap.player.id ? null : minefield.infoturn);
+			return change ? this.describeChange("Last turn", change) : "";
 		},
 
 		togglePredictDialog: function () {
@@ -658,8 +823,28 @@ function wrapper() { // wrapper for injection
 			$("<button class='mpt-torps-max' title='Assume the lightest possible hull and weapons, leaving the most mass for torps'>Max torps</button>").appendTo(row).on("click", function () { plugin.setTorpsMode("max"); });
 			$("<button class='mpt-torps-min' title='Assume the heaviest possible hull and weapons, leaving the least mass for torps'>Min torps</button>").appendTo(row).on("click", function () { plugin.setTorpsMode("min"); });
 
-			row = $("<div class='mpt-row'></div>").appendTo(tool);
-			$("<label style='width: auto; color: #CCCCCC'><input type='checkbox' class='mpt-enemysweep'/> Assume other ships with beams sweep</label>").appendTo(row);
+			//multi select drop down of whose ships are assumed to sweep: allied ships, and other players by race
+			row = $("<div class='mpt-row'><label>Sweeping</label></div>").appendTo(tool);
+			var drop = $("<div class='mpt-sweepdrop'></div>").appendTo(row);
+			$("<button class='mpt-sweepbtn' title='Other players whose ships are assumed to be mine sweeping'></button>").appendTo(drop)
+				.on("click", function () { drop.find(".mpt-sweeplist").toggle(); });
+			var list = $("<div class='mpt-sweeplist'></div>").appendTo(drop);
+			$("<label><input type='checkbox' class='mpt-alliedsweep'/> Allied ships</label>").appendTo(list);
+			for (var i = 0; i < vgap.players.length; i++) {
+				var p = vgap.players[i];
+				if (p.id == vgap.player.id)
+					continue;
+				var race = vgap.getRace(p.raceid);
+				$("<label></label>")
+					.append($("<input type='checkbox' class='mpt-sweeprace'/>").attr("data-id", p.id))
+					.append(document.createTextNode(" " + (race ? race.adjective : "Player " + p.id) + " (" + p.username + ")"))
+					.appendTo(list);
+			}
+			//clicking elsewhere in the dialog closes the list
+			tool.on("click", function (e) {
+				if (!$(e.target).closest(".mpt-sweepdrop").length)
+					tool.find(".mpt-sweeplist").hide();
+			});
 
 			$("<div class='mpt-info'></div>").appendTo(tool);
 
@@ -702,7 +887,11 @@ function wrapper() { // wrapper for injection
 			draft.torps = Math.max(0, parseInt(tool.find(".mpt-torps").val()) || 0);
 			var oldTorpId = draft.torpId;
 			draft.torpId = parseInt(tool.find(".mpt-torp").val()) || 1;
-			this.assumeEnemySweep = tool.find(".mpt-enemysweep").is(":checked");
+			this.assumeAlliedSweep = tool.find(".mpt-alliedsweep").is(":checked");
+			var sweepPlayers = {};
+			tool.find(".mpt-sweeprace:checked").each(function () { sweepPlayers[$(this).attr("data-id")] = true; });
+			this.sweepPlayers = sweepPlayers;
+			this.saveSweepSettings();
 
 			//a foreign ship's torp estimate assumes a launcher of the chosen type when its own type is not visible
 			var ship = draft.locType == "ship" && draft.torpsNote && draft.torpId != oldTorpId ? vgap.getShip(draft.shipId) : null;
@@ -731,8 +920,12 @@ function wrapper() { // wrapper for injection
 				tool.find(".mpt-owner").val(draft.ownerId);
 				tool.find(".mpt-torps").val(draft.torps);
 				tool.find(".mpt-torp").val(draft.torpId);
-				tool.find(".mpt-enemysweep").prop("checked", this.assumeEnemySweep);
+				tool.find(".mpt-alliedsweep").prop("checked", this.assumeAlliedSweep);
+				var sweepPlayers = this.sweepPlayers;
+				tool.find(".mpt-sweeprace").each(function () { $(this).prop("checked", !!sweepPlayers[$(this).attr("data-id")]); });
 			}
+			tool.find(".mpt-sweepbtn").text(this.describeSweepers());
+
 			//mines per torp for the selected race (robots lay 4 times more)
 			var perTorpFactor = this.raceOf(draft.ownerId) == 9 ? 4 : 1;
 			tool.find(".mpt-torp option").each(function () {
@@ -793,8 +986,9 @@ function wrapper() { // wrapper for injection
 			var tool = $("#MinePredictTool");
 			if (!tool.length)
 				return;
+			this.checkTurn();
 			var draft = this.draft;
-			var valid = draft.x != null && draft.torps > 0;
+			var valid =draft.x != null && draft.torps > 0;
 			var editing = this.editingIndex != null;
 			tool.find(".mpt-lay").prop("disabled", !valid).text(editing ? "Update Minefield" : "Lay Minefield");
 			tool.find(".mpt-cancel").toggle(editing);
@@ -820,6 +1014,23 @@ function wrapper() { // wrapper for injection
 				$("<span class='mpt-edit' title='Load into the dialog to change it'></span>").html(text).attr("data-index", i).appendTo(item);
 				$("<a class='mpt-remove' title='Remove'>&#x2715;</a>").attr("data-index", i).appendTo(item);
 			}
+		},
+
+		/**
+		 * Summary of the assumed sweepers for the drop down button
+		 */
+		describeSweepers: function () {
+			var names = [];
+			if (this.assumeAlliedSweep)
+				names.push("Allies");
+			for (var i = 0; i < vgap.players.length; i++) {
+				var p = vgap.players[i];
+				if (this.sweepPlayers[p.id]) {
+					var race = vgap.getRace(p.raceid);
+					names.push(race ? race.adjective : "Player " + p.id);
+				}
+			}
+			return (names.length ? names.join(", ") : "None assumed") + " ▾";
 		},
 
 		/**
@@ -1094,10 +1305,12 @@ function wrapper() { // wrapper for injection
 			var draft = this.draft;
 			if (draft.x == null || draft.torps <= 0)
 				return;
+			this.checkTurn();
+			var laid = $.extend({}, draft, { turnKey: this.predictionsTurn });
 			if (this.editingIndex != null && this.editingIndex < this.predictions.length)
-				this.predictions[this.editingIndex] = $.extend({}, draft);
+				this.predictions[this.editingIndex] = laid;
 			else
-				this.predictions.push($.extend({}, draft));
+				this.predictions.push(laid);
 			this.savePredictions();
 			this.resetDraft();
 		},
@@ -1184,10 +1397,13 @@ function wrapper() { // wrapper for injection
 				var raceId = this.raceOf(s.ownerid);
 				var hull = vgap.getHull(s.hullid);
 				var known = s.ownerid == vgap.player.id || s.allyupdate;
+				//other players' ships assumed to sweep: allied ones when that is chosen, and those of the chosen races
+				var assumed = s.ownerid != vgap.player.id && ((this.assumeAlliedSweep && vgap.allied(s.ownerid)) || !!this.sweepPlayers[s.ownerid]);
 				var beams = 0, beamId = 0, fighters = 0;
 
 				if (known) {
-					if (s.mission != 1 || s.neutronium <= 0)
+					//loadout and orders are visible: an assumed sweeper sweeps whatever its mission, the rest only on mine sweep
+					if ((!assumed && s.mission != 1) || s.neutronium <= 0)
 						continue;
 					beams = s.beams;
 					beamId = s.beamid;
@@ -1196,7 +1412,7 @@ function wrapper() { // wrapper for injection
 					if (raceId == 11 && s.bays > 0)
 						fighters = s.ammo;
 				}
-				else if (this.assumeEnemySweep) {
+				else if (assumed) {
 					//missions, beam types and fighters of other players are hidden, so assume the worst
 					beams = s.beams || (hull ? hull.beams : 0);
 					beamId = s.beamid || 10;
@@ -1340,6 +1556,7 @@ function wrapper() { // wrapper for injection
 		 * draws since the hover scan asks on every mouse move; anything that changes them redraws the map.
 		 */
 		getPredictedFields: function () {
+			this.checkTurn();
 			if (this.predictedFieldsCache)
 				return this.predictedFieldsCache;
 			var fields = [];
@@ -1384,6 +1601,16 @@ function wrapper() { // wrapper for injection
 			if (vgap.minefieldDensity(field.finalUnits) > 1)
 				html += "<div>Density: " + vgap.minefieldDensity(field.finalUnits) + "</div>";
 			html += "<div>" + (field.joinedId ? "Joins minefield " + field.joinedId : "New field") + (field.predictionCount > 1 ? ", " + field.predictionCount + " layings" : "") + "</div>";
+
+			//predicted change this turn, from the field's current size
+			var current = null;
+			for (var i = 0; field.joinedId && i < vgap.minefields.length; i++) {
+				if (vgap.minefields[i].id == field.joinedId)
+					current = vgap.minefields[i];
+			}
+			html += this.describeChange("This turn", { delta: field.finalUnits - (current ? current.units : 0) });
+			if (current)
+				html += this.fieldChangeLine(current);
 			html += "<div>" + (race ? race.adjective : "?") + " (" + player.username + ")</div>";
 			html += "<div style='color: #AAAAAA'>After this turn's sweeping and decay</div>";
 			html += "</div>";
@@ -1447,6 +1674,7 @@ function wrapper() { // wrapper for injection
 		 * @return      {regular, web, totalRegular, totalWeb} or null when no predicted enemy field is involved
 		 */
 		predictedMineDistance: function (ship) {
+			this.checkTurn();
 			if (this.predictions.length == 0 || (ship.x == ship.targetx && ship.y == ship.targety))
 				return null;
 			var hostile = function (ownerId) { return ownerId != vgap.player.id && !vgap.allied(ownerId); };
@@ -1734,6 +1962,7 @@ function wrapper() { // wrapper for injection
 	vgaPlanets.prototype.minefieldsAt = function (x, y) {
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		var found = plugin.oldMinefieldsAt.apply(this, arguments);
+		plugin.checkTurn();
 		if (vgap.editmode || plugin.hideMinefields || plugin.predictions.length == 0)
 			return found;
 		try {
@@ -1758,7 +1987,17 @@ function wrapper() { // wrapper for injection
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		if (minefield && minefield.isPredicted)
 			return plugin.predictedFieldScan(minefield.field);
-		return plugin.oldMinefieldScan.apply(this, arguments);
+		var html = plugin.oldMinefieldScan.apply(this, arguments);
+		try {
+			//add how the field changed last turn, inside the panel's closing tag
+			var line = plugin.fieldChangeLine(minefield);
+			var end = html.lastIndexOf("</div>");
+			if (line && end >= 0)
+				html = html.substring(0, end) + line + html.substring(end);
+		} catch (err) {
+			console.log("MineLayering plugin: minefield change failed. " + err);
+		}
+		return html;
 	};
 
 
