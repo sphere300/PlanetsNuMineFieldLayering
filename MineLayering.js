@@ -34,8 +34,13 @@ the torpedo type and count, and where the mines are laid: a grid square or a shi
 following the host order: mine laying (Robots lay 4x, field size caps from Lay Large / Dense Minefields, joining the
 closest field of the same owner and type), mine sweeping (beams sweep 4x normal / 3x web mines, normal fields can be
 swept from 5 ly outside, Colonial fighters sweep 20 units each within 100 ly unless the owner has fighter sweep
-immunity, ion storms block beam sweeping, allies with safe passage do not sweep) and decay (5%, 15% touching a nebula).
-The dashed red ring is the field as laid, before sweeping and decay. Predictions also feed the Mine Layering overlay.
+immunity, ion storms block beam sweeping, allies with safe passage do not sweep), decay (5%, 15% touching a nebula) and
+mines destroy mines (touching normal fields of players without safe passage both lose the smaller field's mines; web and
+hidden fields take no part, and relations between two other players are unknown so they are assumed hostile).
+The dashed red ring is the field as laid, before sweeping and decay. A field that loses mines to mines destroy mines gets
+an orange ring at its size before the collision with arrows pointing in to its size after; for another player's field a
+predicted field collides with, the size after is a dashed orange ring and its hover panel shows the predicted loss.
+Predictions also feed the Mine Layering overlay.
 Sweeping is predicted from ships whose missions you can see (your own and allies sharing updates) and your starbases.
 Other players' missions are hidden, so you can choose to assume that allied ships sweep, and pick races whose ships
 are all assumed to sweep (unseen beams count as the best beam, so this is a worst case for the field).
@@ -446,6 +451,7 @@ function wrapper() { // wrapper for injection
 		assumeAlliedSweep: false,	//treat allied players' ships with beams as mine sweeping
 		sweepPlayers: {},	//player ids whose ships with beams are all treated as mine sweeping
 		predictColor: "#FF2020",
+		collisionColor: "#FFA020",	//mines lost to mines destroy mines
 		hatchPattern: null,
 		shipPickPixels: 16,	//how close to a ship (in screen pixels) a click must be to pick it
 		squareZoom: 10,		//zoom at which NU draws the warp well squares; below it square picks snap to planets
@@ -1257,7 +1263,21 @@ function wrapper() { // wrapper for injection
 			html += "<br/>Radius " + field.laidRadius + " ly as laid";
 			if (field.sweptUnits > 0)
 				html += ", " + field.sweptUnits + " swept";
-			html += " &rarr; <b style='color:#FF6060'>" + field.finalRadius + " ly</b> after " + (field.sweptUnits > 0 ? "sweep and " : "") + "decay";
+			if (field.collidedUnits > 0)
+				html += ", " + field.collidedUnits + " destroyed by mines";
+			var steps = [];
+			if (field.sweptUnits > 0)
+				steps.push("sweep");
+			steps.push("decay");
+			if (field.collidedUnits > 0)
+				steps.push("mines destroy mines");
+			html += " &rarr; <b style='color:#FF6060'>" + field.finalRadius + " ly</b> after " +
+				(steps.length > 1 ? steps.slice(0, -1).join(", ") + " and " : "") + steps[steps.length - 1];
+			for (var c = 0; c < field.collisions.length; c++) {
+				var other = field.collisions[c].field;
+				html += "<br/><span style='color: " + this.collisionColor + "'>Collides with " + this.raceName(other.ownerid) + " field at (" + other.x + ", " + other.y + "): -" +
+					field.collisions[c].units + " each" + (other.finalUnits <= 0 ? ", destroys it" : "") + "</span>";
+			}
 			return html;
 		},
 
@@ -1667,16 +1687,20 @@ function wrapper() { // wrapper for injection
 		 * Host SweepMines for one sweeper against one field
 		 */
 		sweepField: function (field, sw) {
-			if (field.units <= 0 || field.ishidden)
-				return;
-			if (sw.ownerId == field.ownerid || this.safePassage(sw.ownerId, field.ownerid))
-				return;
-			if (this.raceOf(sw.ownerId) == 12 && this.raceOf(field.ownerid) == 12)	//horwasp don't sweep horwasp mines
+			if (field.units <= 0 || field.ishidden || sw.ownerId == field.ownerid)
 				return;
 
+			//out of reach checked first, as every sweeper is tried against every field
 			var dist = this.distance(sw.x, sw.y, field.x, field.y);
 			var distanceOutside = Math.floor(dist - field.radius);
 			var distanceToSweep = distanceOutside - (field.isweb ? 0 : 5);
+			if (distanceToSweep > 0 && !(sw.fighters > 0 && distanceOutside <= 100))
+				return;
+
+			if (this.safePassage(sw.ownerId, field.ownerid))
+				return;
+			if (this.raceOf(sw.ownerId) == 12 && this.raceOf(field.ownerid) == 12)	//horwasp don't sweep horwasp mines
+				return;
 
 			//colonial fighter sweeping
 			if (sw.fighters > 0 && distanceOutside <= 100 && !field.isweb && !this.hasAdvantage(field.ownerid, 70)) {
@@ -1723,7 +1747,8 @@ function wrapper() { // wrapper for injection
 		 * Simulate this turn's host run for the predicted layings: mine laying, then (optionally) sweeping and decay of
 		 * the fields they touch.
 		 * @param predictions   list of layings, laid in order
-		 * @param withAftermath also sweep and decay the touched fields (stored on each result's field as finalRadius)
+		 * @param withAftermath also sweep, decay and run mines destroy mines on all fields (stored on each field as
+		 *                      finalUnits / finalRadius, with collidedUnits and collisions for mines destroy mines)
 		 * @return      {fields: all minefields after laying, results: [{field, joined, torpsUsed, unitsLaid, capped}]}
 		 */
 		simulateLaying: function (predictions, withAftermath) {
@@ -1735,31 +1760,84 @@ function wrapper() { // wrapper for injection
 			if (!withAftermath || results.length == 0)
 				return { fields: fields, results: results };
 
-			//work on copies so the returned fields stay as laid
-			var touched = [];
-			for (var i = 0; i < results.length; i++) {
-				var field = results[i].field;
-				if (touched.indexOf(field) < 0) {
-					touched.push(field);
-					field.laidRadius = field.radius;
-					field.after = { ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, ishidden: field.ishidden, units: field.units, radius: field.radius, sweptUnits: 0 };
-				}
+			//every field is swept and decayed, since any of them can collide with a predicted field afterwards.
+			//Work on copies so the returned fields stay as laid.
+			for (var i = 0; i < fields.length; i++) {
+				var field = fields[i];
+				field.laidRadius = field.radius;
+				field.after = { ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, ishidden: field.ishidden, units: field.units, radius: field.radius, sweptUnits: 0 };
 			}
 
 			var sweepers = this.getSweepers();
 			for (var s = 0; s < sweepers.length; s++) {
-				for (var t = 0; t < touched.length; t++)
-					this.sweepField(touched[t].after, sweepers[s]);
+				for (var i = 0; i < fields.length; i++)
+					this.sweepField(fields[i].after, sweepers[s]);
 			}
-			for (var t = 0; t < touched.length; t++) {
-				var after = touched[t].after;
+			for (var i = 0; i < fields.length; i++) {
+				var after = fields[i].after;
 				this.decayField(after);
-				touched[t].laidUnits = touched[t].units;
-				touched[t].finalUnits = after.units;
-				touched[t].finalRadius = after.radius;
-				touched[t].sweptUnits = after.sweptUnits;
+				after.decayedUnits = after.units;
+				after.decayedRadius = after.radius;
 			}
-			return { fields: fields, results: results };
+
+			var collisions = this.minesDestroyMines(fields);
+
+			for (var i = 0; i < fields.length; i++) {
+				var field = fields[i];
+				var after = field.after;
+				field.laidUnits = field.units;
+				field.decayedUnits = after.decayedUnits;
+				field.preCollisionRadius = after.decayedRadius;
+				field.collidedUnits = after.decayedUnits - after.units;
+				field.collisions = [];
+				field.finalUnits = after.units;
+				field.finalRadius = after.radius;
+				field.sweptUnits = after.sweptUnits;
+			}
+			for (var c = 0; c < collisions.length; c++) {
+				collisions[c].a.collisions.push({ field: collisions[c].b, units: collisions[c].units });
+				collisions[c].b.collisions.push({ field: collisions[c].a, units: collisions[c].units });
+			}
+			return { fields: fields, results: results, collisions: collisions };
+		},
+
+		/**
+		 * Host MinesDestroyMines, on the fields' after sweeping and decay copies (field.after). Touching normal fields
+		 * of players without safe passage (and not both Horwasp) destroy each other: both lose the smaller field's
+		 * mines. Web and hidden fields take no part. Relations between two other players are not known, so they
+		 * are assumed to have no safe passage.
+		 * @return      list of {a, b, units}: the fields that collided and the mines each lost
+		 */
+		minesDestroyMines: function (fields) {
+			var list = fields.filter(function (f) { return !f.isweb && !f.ishidden; });
+			var live = function () { return list.filter(function (f) { return f.after.units > 0; }); };
+			var collisions = [];
+			var outer = live();
+			for (var i = 0; i < outer.length; i++) {
+				var a = outer[i];
+				var inner = live();
+				for (var j = 0; j < inner.length; j++) {
+					var b = inner[j];
+					if (a.ownerid == b.ownerid)
+						continue;
+					var A = a.after;
+					var B = b.after;
+					if (this.distance(A.x, A.y, B.x, B.y) >= A.radius + B.radius)
+						continue;
+					if (this.safePassage(a.ownerid, b.ownerid))
+						continue;
+					if (this.raceOf(a.ownerid) == 12 && this.raceOf(b.ownerid) == 12)
+						continue;
+					var lost = Math.min(A.units, B.units);
+					A.units -= lost;
+					B.units -= lost;
+					A.radius = vgap.minefieldRadius(A.units);
+					B.radius = vgap.minefieldRadius(B.units);
+					if (lost > 0)
+						collisions.push({ a: a, b: b, units: lost });
+				}
+			}
+			return collisions;
 		},
 
 		predictedFieldsCache: null,	//predicted fields for hover scans, reset on every map draw
@@ -1769,10 +1847,20 @@ function wrapper() { // wrapper for injection
 		 * draws since the hover scan asks on every mouse move; anything that changes them redraws the map.
 		 */
 		getPredictedFields: function () {
+			return this.getPredictedSimulation().fields;
+		},
+
+		/**
+		 * The predicted fields (see getPredictedFields) and the other fields they collide with (mines destroy mines),
+		 * cached between map draws like getPredictedFields
+		 * @return      {fields, collided}
+		 */
+		getPredictedSimulation: function () {
 			this.checkTurn();
 			if (this.predictedFieldsCache)
 				return this.predictedFieldsCache;
 			var fields = [];
+			var collided = [];
 			if (this.predictions.length > 0) {
 				var results = this.simulateLaying(this.predictions, true).results;
 				for (var i = 0; i < results.length; i++) {
@@ -1784,15 +1872,60 @@ function wrapper() { // wrapper for injection
 					}
 					field.predictionCount++;
 				}
+				for (var i = 0; i < fields.length; i++) {
+					for (var c = 0; c < fields[i].collisions.length; c++) {
+						var other = fields[i].collisions[c].field;
+						if (fields.indexOf(other) < 0 && collided.indexOf(other) < 0) {
+							other.joinedId = other.id > 0 ? other.id : 0;
+							other.predictionCount = 0;
+							collided.push(other);
+						}
+					}
+				}
 			}
-			this.predictedFieldsCache = fields;
-			return fields;
+			this.predictedFieldsCache = { fields: fields, collided: collided };
+			return this.predictedFieldsCache;
+		},
+
+		raceName: function (playerId) {
+			var race = vgap.getRace(this.raceOf(playerId));
+			return race ? race.adjective : "Player " + playerId;
+		},
+
+		/**
+		 * Hover lines for a field's mines destroy mines collisions
+		 */
+		collisionLines: function (field) {
+			var html = "";
+			for (var c = 0; c < (field.collisions || []).length; c++) {
+				var other = field.collisions[c].field;
+				html += "<div style='color: " + this.collisionColor + "'>Mines destroy mines: -" + field.collisions[c].units + " with " +
+					this.raceName(other.ownerid) + " field at (" + other.x + ", " + other.y + ")" + (other.finalUnits <= 0 ? ", destroying it" : "") + "</div>";
+			}
+			return html;
+		},
+
+		/**
+		 * Lines for NU's hover panel of a real minefield that a predicted field collides with
+		 */
+		predictedCollisionLine: function (minefield) {
+			if (!(minefield.id > 0) || this.hideMinefields || this.predictions.length == 0)
+				return "";
+			var collided = this.getPredictedSimulation().collided;
+			for (var i = 0; i < collided.length; i++) {
+				var field = collided[i];
+				if (field.id == minefield.id) {
+					return "<div style='color: " + this.collisionColor + "'>PREDICTED: " + field.collidedUnits + " mines destroyed by predicted mines &rarr; " +
+						field.finalUnits + " mines, radius " + field.finalRadius + " (after sweeping and decay)</div>" + this.collisionLines(field);
+				}
+			}
+			return "";
 		},
 
 		/**
 		 * Hover scan panel for a predicted minefield, styled like NU's minefield panel but marked as predicted
 		 */
-		predictedFieldScan: function (field) {
+		predictedFieldScan: function (field, inCleared) {
 			var player = vgap.getPlayer(field.ownerid);
 			var race = vgap.getRace(player.raceid);
 			var cls = "EnemyItem";
@@ -1807,13 +1940,19 @@ function wrapper() { // wrapper for injection
 			var html = "<div class='ItemSelection " + cls + "' style='border: 1px dashed " + this.predictColor + ";'>";
 			html += "<img src='" + img + "'/>";
 			html += "<div class='ItemTitle' style='color: #FF6060'>PREDICTED" + (field.isweb ? " Web" : "") + " Minefield</div>";
+			if (inCleared)
+				html += "<div style='color: " + this.collisionColor + "'>" + (field.finalUnits > 0 ? "Area cleared" : "Field destroyed") + " by mines destroy mines</div>";
 			html += "<div>Mines: " + field.finalUnits + " (" + field.laidUnits + " as laid)</div>";
 			html += "<div>Radius: " + field.finalRadius + " (" + field.laidRadius + " as laid)</div>";
 			if (field.sweptUnits > 0)
 				html += "<div>Swept: " + field.sweptUnits + "</div>";
+			html += this.collisionLines(field);
 			if (vgap.minefieldDensity(field.finalUnits) > 1)
 				html += "<div>Density: " + vgap.minefieldDensity(field.finalUnits) + "</div>";
-			html += "<div>" + (field.joinedId ? "Joins minefield " + field.joinedId : "New field") + (field.predictionCount > 1 ? ", " + field.predictionCount + " layings" : "") + "</div>";
+			if (field.predictionCount > 0)
+				html += "<div>" + (field.joinedId ? "Joins minefield " + field.joinedId : "New field") + (field.predictionCount > 1 ? ", " + field.predictionCount + " layings" : "") + "</div>";
+			else
+				html += "<div>" + (field.joinedId ? "Minefield " + field.joinedId : "Field from your ships' orders") + ", hit by predicted mines</div>";
 
 			//predicted change this turn, from the field's current size
 			var current = null;
@@ -1825,7 +1964,7 @@ function wrapper() { // wrapper for injection
 			if (current)
 				html += this.fieldChangeLine(current);
 			html += "<div>" + (race ? race.adjective : "?") + " (" + player.username + ")</div>";
-			html += "<div style='color: #AAAAAA'>After this turn's sweeping and decay</div>";
+			html += "<div style='color: #AAAAAA'>After this turn's sweeping, decay and mines destroy mines</div>";
 			html += "</div>";
 			return html;
 		},
@@ -1892,7 +2031,8 @@ function wrapper() { // wrapper for injection
 				return null;
 			var hostile = function (ownerId) { return ownerId != vgap.player.id && !vgap.allied(ownerId); };
 
-			var results = this.simulateLaying(this.predictions, true).results;
+			var sim = this.simulateLaying(this.predictions, true);
+			var results = sim.results;
 			var predicted = [];
 			var replacedIds = [];
 			for (var i = 0; i < results.length; i++) {
@@ -1905,9 +2045,18 @@ function wrapper() { // wrapper for injection
 			if (predicted.length == 0)
 				return null;
 
-			//current enemy fields the predictions do not change (NU only checks the originals, id > 0)
+			//current enemy fields the predictions do not lay into (NU only checks the originals, id > 0); those a
+			//predicted field collides with count at their size after mines destroy mines
+			var collided = {};
+			for (var i = 0; i < sim.fields.length; i++) {
+				if (sim.fields[i].id > 0 && sim.fields[i].collidedUnits > 0)
+					collided[sim.fields[i].id] = sim.fields[i];
+			}
 			var current = vgap.minefields.filter(function (mf) {
 				return mf.id > 0 && hostile(mf.ownerid) && replacedIds.indexOf(mf.id) < 0;
+			}).map(function (mf) {
+				var f = collided[mf.id];
+				return f ? { x: f.x, y: f.y, isweb: f.isweb, radius: f.finalRadius } : mf;
 			});
 
 			var plugin = this;
@@ -2009,6 +2158,64 @@ function wrapper() { // wrapper for injection
 		},
 
 		/**
+		 * Show the mines a field loses to mines destroy mines: a circle at its size before the collision (after sweeping
+		 * and decay), one at its size after, and arrows pointing in from the outer circle to the inner one. A field that
+		 * is destroyed has its arrows meet at the centre.
+		 * @param drawInner  also draw the inner circle (the predicted fields already show it as their hatched circle)
+		 */
+		drawCollision: function (ctx, field, drawInner) {
+			if (!(field.collidedUnits > 0))
+				return;
+			var map = vgap.map;
+			var sx = map.screenX(field.x);
+			var sy = map.screenY(field.y);
+			var outer = field.preCollisionRadius * map.zoom;
+			var inner = Math.max(0, field.finalRadius) * map.zoom;
+
+			ctx.save();
+			ctx.strokeStyle = colorToRGBA(this.collisionColor, 0.9);
+			ctx.lineWidth = 1.5;
+			ctx.setLineDash([]);
+			ctx.beginPath();
+			ctx.arc(sx, sy, outer, 0, Math.PI * 2, false);
+			ctx.stroke();
+			if (drawInner && inner > 0) {
+				ctx.setLineDash([4, 3]);
+				ctx.beginPath();
+				ctx.arc(sx, sy, inner, 0, Math.PI * 2, false);
+				ctx.stroke();
+				ctx.setLineDash([]);
+			}
+
+			//arrows only when there is room for them between the circles
+			var gap = outer - inner;
+			if (gap >= 6) {
+				var count = outer > 60 ? 12 : 8;
+				var head = Math.min(7, gap * 0.45);
+				ctx.lineWidth = 1.5;
+				ctx.beginPath();
+				for (var k = 0; k < count; k++) {
+					//offset half a step so the arrows miss the crosshair and the axes
+					var angle = (k + 0.5) * Math.PI * 2 / count;
+					var cos = Math.cos(angle);
+					var sin = Math.sin(angle);
+					var tipX = sx + cos * inner;
+					var tipY = sy + sin * inner;
+					ctx.moveTo(sx + cos * outer, sy + sin * outer);
+					ctx.lineTo(tipX, tipY);
+					//arrow head: two barbs from the tip, back towards the outer circle
+					for (var side = -1; side <= 1; side += 2) {
+						var barb = angle + side * Math.PI / 6;
+						ctx.moveTo(tipX, tipY);
+						ctx.lineTo(tipX + Math.cos(barb) * head, tipY + Math.sin(barb) * head);
+					}
+				}
+				ctx.stroke();
+			}
+			ctx.restore();
+		},
+
+		/**
 		 * Draw the laid predictions as red hatched circles (after sweeping and decay) with a dashed ring for the field
 		 * as laid, and the dialog's pending laying as a dashed outline
 		 */
@@ -2026,13 +2233,13 @@ function wrapper() { // wrapper for injection
 
 			//Hide Minefields hides the predicted fields too (the pending laying's crosshair stays so the dialog is usable)
 			if (this.predictions.length > 0 && !this.hideMinefields) {
-				var results = this.simulateLaying(this.predictions, true).results;
-				var drawn = [];
-				for (var i = 0; i < results.length; i++) {
-					var field = results[i].field;
-					if (drawn.indexOf(field) >= 0)
-						continue;
-					drawn.push(field);
+				var sim = this.getPredictedSimulation();
+				//other players' fields the predicted fields collide with: their size before and after the collision
+				for (var i = 0; i < sim.collided.length; i++)
+					this.drawCollision(ctx, sim.collided[i], true);
+
+				for (var i = 0; i < sim.fields.length; i++) {
+					var field = sim.fields[i];
 					var sx = map.screenX(field.x);
 					var sy = map.screenY(field.y);
 
@@ -2047,7 +2254,8 @@ function wrapper() { // wrapper for injection
 						ctx.fill();
 						ctx.stroke();
 					}
-					if (field.laidRadius > field.finalRadius) {
+					//the collision ring sits at the size after sweeping and decay, so only draw the laid ring outside it
+					if (field.laidRadius > field.preCollisionRadius) {
 						ctx.strokeStyle = colorToRGBA(this.predictColor, 0.6);
 						ctx.lineWidth = 1;
 						ctx.setLineDash([4, 4]);
@@ -2056,6 +2264,7 @@ function wrapper() { // wrapper for injection
 						ctx.stroke();
 						ctx.setLineDash([]);
 					}
+					this.drawCollision(ctx, field, false);
 					ctx.fillStyle = this.predictColor;
 					ctx.beginPath();
 					ctx.arc(sx, sy, 2, 0, Math.PI * 2, false);
@@ -2179,12 +2388,22 @@ function wrapper() { // wrapper for injection
 		if (vgap.editmode || plugin.hideMinefields || plugin.predictions.length == 0)
 			return found;
 		try {
-			var predicted = plugin.getPredictedFields();
-			for (var i = 0; i < predicted.length; i++) {
-				var field = predicted[i];
-				if (field.finalRadius > 0 && plugin.distance(field.x, field.y, x, y) <= field.finalRadius)
-					found.push({ isPredicted: true, field: field, id: 0, ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, units: field.finalUnits, radius: field.finalRadius });
-			}
+			var sim = plugin.getPredictedSimulation();
+			var add = function (field, collidedOnly) {
+				//a field that loses mines to mines destroy mines also shows over the area it loses
+				var reach = Math.max(field.finalRadius, field.collidedUnits > 0 ? field.preCollisionRadius : 0);
+				if (!(reach > 0))
+					return;
+				var dist = plugin.distance(field.x, field.y, x, y);
+				if (dist > reach)
+					return;
+				//NU already lists a real field hit by a predicted one when the mouse is over it; its panel gets the prediction
+				if (collidedOnly && field.id > 0 && found.some(function (mf) { return mf.id == field.id; }))
+					return;
+				found.push({ isPredicted: true, field: field, inCleared: dist > field.finalRadius, id: 0, ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, units: field.finalUnits, radius: field.finalRadius });
+			};
+			sim.fields.forEach(function (field) { add(field, false); });
+			sim.collided.forEach(function (field) { add(field, true); });
 		} catch (err) {
 			console.log("MineLayering plugin: predicted minefield scan failed. " + err);
 		}
@@ -2199,11 +2418,11 @@ function wrapper() { // wrapper for injection
 	sharedContent.prototype.minefieldScan = function (minefield) {
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		if (minefield && minefield.isPredicted)
-			return plugin.predictedFieldScan(minefield.field);
+			return plugin.predictedFieldScan(minefield.field, minefield.inCleared);
 		var html = plugin.oldMinefieldScan.apply(this, arguments);
 		try {
 			//add how the field changed last turn, inside the panel's closing tag
-			var line = plugin.fieldChangeLine(minefield) + plugin.layingLine(minefield);
+			var line = plugin.fieldChangeLine(minefield) + plugin.layingLine(minefield) + plugin.predictedCollisionLine(minefield);
 			var end = html.lastIndexOf("</div>");
 			if (line && end >= 0)
 				html = html.substring(0, end) + line + html.substring(end);
