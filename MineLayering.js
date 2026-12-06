@@ -36,11 +36,17 @@ closest field of the same owner and type), mine sweeping (beams sweep 4x normal 
 swept from 5 ly outside, Colonial fighters sweep 20 units each within 100 ly unless the owner has fighter sweep
 immunity, ion storms block beam sweeping, allies with safe passage do not sweep), decay (5%, 15% touching a nebula) and
 mines destroy mines (touching normal fields of players without safe passage both lose the smaller field's mines; web and
-hidden fields take no part, and relations between two other players are unknown so they are assumed hostile).
+hidden fields take no part, players shown on the same team never collide, and other relations between two other players
+are unknown so they are assumed hostile). The Collisions drop down lists every player, checked unless visibly allied
+with the selected race or the selected ship's owner (same team or safe passage both ways); an unchecked player's fields
+do not collide with any field. Changes are kept per selected race.
 The dashed red ring is the field as laid, before sweeping and decay. A field that loses mines to mines destroy mines gets
 an orange ring at its size before the collision with arrows pointing in to its size after; for another player's field a
 predicted field collides with, the size after is a dashed orange ring and its hover panel shows the predicted loss.
 Predictions also feed the Mine Layering overlay.
+While the dialog is open, the laying set up in it is previewed on the map as a fainter hatched circle with a dashed edge,
+simulated together with the laid predictions (replacing the one being edited), so changing the race, mine type, torps
+or location updates it straight away. Its hover panel is marked PREVIEW.
 Sweeping is predicted from ships whose missions you can see (your own and allies sharing updates) and your starbases.
 Other players' missions are hidden, so you can choose to assume that allied ships sweep, and pick races whose ships
 are all assumed to sweep (unseen beams count as the best beam, so this is a worst case for the field).
@@ -450,9 +456,11 @@ function wrapper() { // wrapper for injection
 		pickMode: null,		//"ship" or "square" while waiting for a click on the map
 		assumeAlliedSweep: false,	//treat allied players' ships with beams as mine sweeping
 		sweepPlayers: {},	//player ids whose ships with beams are all treated as mine sweeping
+		collisionOverrides: {},	//selected race's player id: {player id: true/false} where the user changed whether that player's fields collide
 		predictColor: "#FF2020",
 		collisionColor: "#FFA020",	//mines lost to mines destroy mines
 		hatchPattern: null,
+		previewHatchPattern: null,
 		shipPickPixels: 16,	//how close to a ship (in screen pixels) a click must be to pick it
 		squareZoom: 10,		//zoom at which NU draws the warp well squares; below it square picks snap to planets
 
@@ -483,10 +491,11 @@ function wrapper() { // wrapper for injection
 				"#MinePredictTool .mpt-item.mpt-editing { background: rgba(255,32,32,0.25); }" +
 				"#MinePredictTool .mpt-cancel { display: none; }" +
 				"#MinePredictTool .mpt-sweepdrop { position: relative; flex: 1; min-width: 0; }" +
-				"#MinePredictTool .mpt-sweepbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #222222; border-color: #555555; padding: 1px 4px; }" +
+				"#MinePredictTool .mpt-dropbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #222222; border-color: #555555; padding: 1px 4px; }" +
 				"#MinePredictTool .mpt-sweeplist { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 1; max-height: 180px; overflow-y: auto; background: #111111; border: 1px solid #555555; padding: 2px 4px; }" +
 				"#MinePredictTool .mpt-sweeplist label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: #DDDDDD; padding: 1px 0; }" +
-				"#MinePredictTool .mpt-sweeplist label:hover { background: #333333; }";
+				"#MinePredictTool .mpt-sweeplist label:hover { background: #333333; }" +
+				"#MinePredictTool .mpt-sweeplist .mpt-allied { color: #80C0FF; }";
 			head.appendChild(css);
 		},
 
@@ -587,15 +596,16 @@ function wrapper() { // wrapper for injection
 			}
 		},
 
-		sweepKey: "mineLayeringPlugin.sweeping",	//localStorage item: {game: {allied, players: {id: true}}}
+		sweepKey: "mineLayeringPlugin.sweeping",	//localStorage item: {game: {allied, players: {id: true}, collisions: {ownerId: {id: bool}}}}
 		sweepGame: undefined,	//game the assumed sweepers were loaded for
 
 		/**
-		 * Bring back this game's assumed sweepers (allied ships and chosen races)
+		 * Bring back this game's assumed sweepers (allied ships and chosen races) and collision overrides
 		 */
 		loadSweepSettings: function () {
 			this.assumeAlliedSweep = false;
 			this.sweepPlayers = {};
+			this.collisionOverrides = {};
 			if (this.sweepGame == null)
 				return;
 			try {
@@ -604,6 +614,12 @@ function wrapper() { // wrapper for injection
 				if (entry) {
 					this.assumeAlliedSweep = !!entry.allied;
 					this.sweepPlayers = (entry.players && typeof entry.players == "object") ? entry.players : {};
+					var collisions = (entry.collisions && typeof entry.collisions == "object") ? entry.collisions : {};
+					//older saves held one flat {id: bool} list; only the per selected race lists are kept
+					for (var k in collisions) {
+						if (collisions[k] && typeof collisions[k] == "object")
+							this.collisionOverrides[k] = collisions[k];
+					}
 				}
 			} catch (err) {
 			}
@@ -616,8 +632,8 @@ function wrapper() { // wrapper for injection
 				var all = JSON.parse(window.localStorage.getItem(this.sweepKey) || "{}");
 				if (!all || typeof all != "object")
 					all = {};
-				if (this.assumeAlliedSweep || Object.keys(this.sweepPlayers).length > 0)
-					all[this.sweepGame] = { allied: this.assumeAlliedSweep, players: this.sweepPlayers };
+				if (this.assumeAlliedSweep || Object.keys(this.sweepPlayers).length > 0 || Object.keys(this.collisionOverrides).length > 0)
+					all[this.sweepGame] = { allied: this.assumeAlliedSweep, players: this.sweepPlayers, collisions: this.collisionOverrides };
 				else
 					delete all[this.sweepGame];
 				window.localStorage.setItem(this.sweepKey, JSON.stringify(all));
@@ -938,6 +954,7 @@ function wrapper() { // wrapper for injection
 		 */
 		dismissPredictDialog: function () {
 			this.pickMode = null;
+			this.predictedFieldsCache = null;	//the preview goes with the dialog
 			$("body").css("cursor", "");
 			$("#MinePredictTool").remove();
 			$(".minepredictmenu").removeClass("minepredictactive");
@@ -990,6 +1007,57 @@ function wrapper() { // wrapper for injection
 				return !!rel && rel.relationfrom >= 2;
 			}
 			return false;
+		},
+
+		/**
+		 * Are both players on the same team, as the client shows it. Team ids are 1-N in a team game and 0 otherwise.
+		 */
+		sameTeam: function (playerId, otherId) {
+			var a = vgap.getPlayer(playerId);
+			var b = vgap.getPlayer(otherId);
+			return !!a && !!b && a.teamid > 0 && a.teamid == b.teamid;
+		},
+
+		/**
+		 * Can the two players' fields not collide by what the client shows: same team, or safe passage both ways
+		 */
+		visiblyAllied: function (playerId, otherId) {
+			return this.sameTeam(playerId, otherId) || (this.safePassage(playerId, otherId) && this.safePassage(otherId, playerId));
+		},
+
+		/**
+		 * The race selected in the dialog (the selected ship's owner when laying from a ship), whose allies are left
+		 * out of collisions by default
+		 */
+		collisionOwner: function () {
+			return this.draft && this.draft.ownerId > 0 ? this.draft.ownerId : vgap.player.id;
+		},
+
+		/**
+		 * Unless visibly allied with the selected race, a player's fields collide by default
+		 */
+		collisionDefault: function (playerId) {
+			var owner = this.collisionOwner();
+			return playerId == owner || !this.visiblyAllied(owner, playerId);
+		},
+
+		/**
+		 * Is the player checked in the collisions drop down: the user's choice for the selected race, else the default
+		 */
+		collisionEnabled: function (playerId) {
+			var overrides = this.collisionOverrides[this.collisionOwner()];
+			var override = overrides ? overrides[playerId] : null;
+			return override != null ? !!override : this.collisionDefault(playerId);
+		},
+
+		/**
+		 * Do playerId's fields destroy otherId's when touching: both players must be checked in the collisions drop
+		 * down, then host SafePassage from playerId towards otherId, and teammates never collide.
+		 */
+		fieldsCollide: function (playerId, otherId) {
+			if (!this.collisionEnabled(playerId) || !this.collisionEnabled(otherId))
+				return false;
+			return !this.safePassage(playerId, otherId) && !this.sameTeam(playerId, otherId);
 		},
 
 		distance: function (x1, y1, x2, y2) {
@@ -1045,8 +1113,8 @@ function wrapper() { // wrapper for injection
 			//multi select drop down of whose ships are assumed to sweep: allied ships, and other players by race
 			row = $("<div class='mpt-row'><label>Sweeping</label></div>").appendTo(tool);
 			var drop = $("<div class='mpt-sweepdrop'></div>").appendTo(row);
-			$("<button class='mpt-sweepbtn' title='Other players whose ships are assumed to be mine sweeping'></button>").appendTo(drop)
-				.on("click", function () { drop.find(".mpt-sweeplist").toggle(); });
+			$("<button class='mpt-dropbtn mpt-sweepbtn' title='Other players whose ships are assumed to be mine sweeping'></button>").appendTo(drop)
+				.on("click", function () { tool.find(".mpt-sweeplist").not(drop.find(".mpt-sweeplist")).hide(); drop.find(".mpt-sweeplist").toggle(); });
 			var list = $("<div class='mpt-sweeplist'></div>").appendTo(drop);
 			$("<label><input type='checkbox' class='mpt-alliedsweep'/> Allied ships</label>").appendTo(list);
 			for (var i = 0; i < vgap.players.length; i++) {
@@ -1059,10 +1127,26 @@ function wrapper() { // wrapper for injection
 					.append(document.createTextNode(" " + (race ? race.adjective : "Player " + p.id) + " (" + p.username + ")"))
 					.appendTo(list);
 			}
-			//clicking elsewhere in the dialog closes the list
+			//multi select drop down of whose fields take part in mines destroy mines: everyone by default except
+			//players visibly allied with you (same team, or safe passage both ways)
+			row = $("<div class='mpt-row'><label>Collisions</label></div>").appendTo(tool);
+			var collideDrop = $("<div class='mpt-sweepdrop'></div>").appendTo(row);
+			$("<button class='mpt-dropbtn mpt-collidebtn' title='Players whose minefields destroy other minefields where they touch'></button>").appendTo(collideDrop)
+				.on("click", function () { tool.find(".mpt-sweeplist").not(collideDrop.find(".mpt-sweeplist")).hide(); collideDrop.find(".mpt-sweeplist").toggle(); });
+			var collideList = $("<div class='mpt-sweeplist'></div>").appendTo(collideDrop);
+			for (var i = 0; i < vgap.players.length; i++) {
+				var p = vgap.players[i];
+				$("<label></label>")
+					.append($("<input type='checkbox' class='mpt-collideplayer'/>").attr("data-id", p.id))
+					.append(document.createTextNode(" " + this.raceName(p.id) + " (" + p.username + ")" + (p.id == vgap.player.id ? " (you)" : "")))
+					.append($("<span class='mpt-allied'></span>"))
+					.appendTo(collideList);
+			}
+
+			//clicking elsewhere in the dialog closes the lists
 			tool.on("click", function (e) {
-				if (!$(e.target).closest(".mpt-sweepdrop").length)
-					tool.find(".mpt-sweeplist").hide();
+				var inside = $(e.target).closest(".mpt-sweepdrop");
+				tool.find(".mpt-sweeplist").not(inside.find(".mpt-sweeplist")).hide();
 			});
 
 			$("<div class='mpt-info'></div>").appendTo(tool);
@@ -1101,6 +1185,7 @@ function wrapper() { // wrapper for injection
 		readDialog: function () {
 			var tool = $("#MinePredictTool");
 			var draft = this.draft;
+			var oldOwnerId = draft.ownerId;
 			draft.ownerId = parseInt(tool.find(".mpt-owner").val());
 			draft.isWeb = tool.find(".mpt-type").val() == "web" && this.raceOf(draft.ownerId) == 7;
 			draft.torps = Math.max(0, parseInt(tool.find(".mpt-torps").val()) || 0);
@@ -1110,6 +1195,23 @@ function wrapper() { // wrapper for injection
 			var sweepPlayers = {};
 			tool.find(".mpt-sweeprace:checked").each(function () { sweepPlayers[$(this).attr("data-id")] = true; });
 			this.sweepPlayers = sweepPlayers;
+			//the collision checkboxes belong to the selected race: when it changes they still show the old race's
+			//choices, so they are not read and get the new race's instead. Only players that differ from the default
+			//are kept, so the defaults follow alliances as they change.
+			if (draft.ownerId == oldOwnerId) {
+				var overrides = {};
+				var plugin = this;
+				tool.find(".mpt-collideplayer").each(function () {
+					var id = parseInt($(this).attr("data-id"));
+					var checked = $(this).is(":checked");
+					if (checked != plugin.collisionDefault(id))
+						overrides[id] = checked;
+				});
+				if (Object.keys(overrides).length > 0)
+					this.collisionOverrides[draft.ownerId] = overrides;
+				else
+					delete this.collisionOverrides[draft.ownerId];
+			}
 			this.saveSweepSettings();
 
 			//a foreign ship's torp estimate assumes a launcher of the chosen type when its own type is not visible
@@ -1143,7 +1245,15 @@ function wrapper() { // wrapper for injection
 				var sweepPlayers = this.sweepPlayers;
 				tool.find(".mpt-sweeprace").each(function () { $(this).prop("checked", !!sweepPlayers[$(this).attr("data-id")]); });
 			}
+			var plugin = this;
+			//checkboxes are not typed into, so they always show the selected race's settings
+			tool.find(".mpt-collideplayer").each(function () {
+				var id = parseInt($(this).attr("data-id"));
+				$(this).prop("checked", plugin.collisionEnabled(id));
+				$(this).siblings(".mpt-allied").text(!plugin.collisionDefault(id) ? " (allied)" : "");
+			});
 			tool.find(".mpt-sweepbtn").text(this.describeSweepers());
+			tool.find(".mpt-collidebtn").text(this.describeCollisions());
 
 			//mines per torp for the selected race (robots lay 4 times more)
 			var perTorpFactor = this.raceOf(draft.ownerId) == 9 ? 4 : 1;
@@ -1250,6 +1360,21 @@ function wrapper() { // wrapper for injection
 				}
 			}
 			return (names.length ? names.join(", ") : "None assumed") + " ▾";
+		},
+
+		/**
+		 * Summary of the collision players for the drop down button: the players whose fields do not collide
+		 */
+		describeCollisions: function () {
+			var off = [];
+			for (var i = 0; i < vgap.players.length; i++) {
+				var id = vgap.players[i].id;
+				if (!this.collisionEnabled(id))
+					off.push(this.raceName(id));
+			}
+			if (off.length == vgap.players.length)
+				return "None ▾";
+			return (off.length ? "All except " + off.join(", ") : "All players") + " ▾";
 		},
 
 		/**
@@ -1509,10 +1634,14 @@ function wrapper() { // wrapper for injection
 		},
 
 		/**
-		 * Put the dialog back to its defaults, ready for a new laying
+		 * Put the dialog back to its defaults, ready for a new laying. The selected race stays, as the collision
+		 * settings follow it.
 		 */
 		resetDraft: function () {
+			var ownerId = this.draft ? this.draft.ownerId : null;
 			this.draft = this.newDraft();
+			if (ownerId > 0)
+				this.draft.ownerId = ownerId;
 			this.editingIndex = null;
 			this.setPickMode(null);
 			vgap.map.draw();
@@ -1804,8 +1933,9 @@ function wrapper() { // wrapper for injection
 		/**
 		 * Host MinesDestroyMines, on the fields' after sweeping and decay copies (field.after). Touching normal fields
 		 * of players without safe passage (and not both Horwasp) destroy each other: both lose the smaller field's
-		 * mines. Web and hidden fields take no part. Relations between two other players are not known, so they
-		 * are assumed to have no safe passage.
+		 * mines. Web and hidden fields take no part. Players shown on the same team never collide. Other relations
+		 * between two other players are not known, so they are assumed to have no safe passage. Players unchecked
+		 * in the Collisions drop down take no part (see fieldsCollide).
 		 * @return      list of {a, b, units}: the fields that collided and the mines each lost
 		 */
 		minesDestroyMines: function (fields) {
@@ -1824,7 +1954,7 @@ function wrapper() { // wrapper for injection
 					var B = b.after;
 					if (this.distance(A.x, A.y, B.x, B.y) >= A.radius + B.radius)
 						continue;
-					if (this.safePassage(a.ownerid, b.ownerid))
+					if (!this.fieldsCollide(a.ownerid, b.ownerid))
 						continue;
 					if (this.raceOf(a.ownerid) == 12 && this.raceOf(b.ownerid) == 12)
 						continue;
@@ -1841,6 +1971,26 @@ function wrapper() { // wrapper for injection
 		},
 
 		predictedFieldsCache: null,	//predicted fields for hover scans, reset on every map draw
+
+		/**
+		 * Is the dialog's pending laying complete enough to preview on the map
+		 */
+		previewActive: function () {
+			var draft = this.draft;
+			return !!draft && draft.x != null && draft.torps > 0 && $("#MinePredictTool").length > 0;
+		},
+
+		/**
+		 * The predictions shown on the map: the laid ones, plus the dialog's pending laying as a preview (in place of
+		 * the prediction being edited, or added at the end)
+		 * @return      {predictions, draftIndex: index of the preview, -1 when there is none}
+		 */
+		activePredictions: function () {
+			if (!this.previewActive())
+				return { predictions: this.predictions, draftIndex: -1 };
+			var withDraft = this.predictionsWithDraft();
+			return { predictions: withDraft.predictions, draftIndex: withDraft.index };
+		},
 
 		/**
 		 * The fields the predictions lay into, after this turn's sweeping and decay, each once. Cached between map
@@ -1861,16 +2011,20 @@ function wrapper() { // wrapper for injection
 				return this.predictedFieldsCache;
 			var fields = [];
 			var collided = [];
-			if (this.predictions.length > 0) {
-				var results = this.simulateLaying(this.predictions, true).results;
+			var active = this.activePredictions();
+			if (active.predictions.length > 0) {
+				var results = this.simulateLaying(active.predictions, true).results;
 				for (var i = 0; i < results.length; i++) {
 					var field = results[i].field;
 					if (fields.indexOf(field) < 0) {
 						field.joinedId = results[i].joined && field.id > 0 ? field.id : 0;
 						field.predictionCount = 0;
+						field.hasPreview = false;
 						fields.push(field);
 					}
 					field.predictionCount++;
+					if (i == active.draftIndex)
+						field.hasPreview = true;
 				}
 				for (var i = 0; i < fields.length; i++) {
 					for (var c = 0; c < fields[i].collisions.length; c++) {
@@ -1909,7 +2063,7 @@ function wrapper() { // wrapper for injection
 		 * Lines for NU's hover panel of a real minefield that a predicted field collides with
 		 */
 		predictedCollisionLine: function (minefield) {
-			if (!(minefield.id > 0) || this.hideMinefields || this.predictions.length == 0)
+			if (!(minefield.id > 0) || this.hideMinefields || this.activePredictions().predictions.length == 0)
 				return "";
 			var collided = this.getPredictedSimulation().collided;
 			for (var i = 0; i < collided.length; i++) {
@@ -1939,7 +2093,9 @@ function wrapper() { // wrapper for injection
 
 			var html = "<div class='ItemSelection " + cls + "' style='border: 1px dashed " + this.predictColor + ";'>";
 			html += "<img src='" + img + "'/>";
-			html += "<div class='ItemTitle' style='color: #FF6060'>PREDICTED" + (field.isweb ? " Web" : "") + " Minefield</div>";
+			html += "<div class='ItemTitle' style='color: #FF6060'>" + (field.hasPreview ? "PREVIEW" : "PREDICTED") + (field.isweb ? " Web" : "") + " Minefield</div>";
+			if (field.hasPreview)
+				html += "<div style='color: #FFFF80'>Includes the laying set up in the dialog (not laid yet)</div>";
 			if (inCleared)
 				html += "<div style='color: " + this.collisionColor + "'>" + (field.finalUnits > 0 ? "Area cleared" : "Field destroyed") + " by mines destroy mines</div>";
 			html += "<div>Mines: " + field.finalUnits + " (" + field.laidUnits + " as laid)</div>";
@@ -1969,17 +2125,21 @@ function wrapper() { // wrapper for injection
 			return html;
 		},
 
-		getHatchPattern: function (ctx) {
-			if (this.hatchPattern)
-				return this.hatchPattern;
+		/**
+		 * Hatching for predicted fields; the preview of the dialog's pending laying gets a fainter one
+		 */
+		getHatchPattern: function (ctx, preview) {
+			var key = preview ? "previewHatchPattern" : "hatchPattern";
+			if (this[key])
+				return this[key];
 			var size = 8;
 			var canvas = document.createElement("canvas");
 			canvas.width = size;
 			canvas.height = size;
 			var pctx = canvas.getContext("2d");
-			pctx.fillStyle = colorToRGBA(this.predictColor, 0.12);
+			pctx.fillStyle = colorToRGBA(this.predictColor, preview ? 0.06 : 0.12);
 			pctx.fillRect(0, 0, size, size);
-			pctx.strokeStyle = colorToRGBA(this.predictColor, 0.75);
+			pctx.strokeStyle = colorToRGBA(this.predictColor, preview ? 0.4 : 0.75);
 			pctx.lineWidth = 1.5;
 			pctx.beginPath();
 			//diagonal lines, drawn past the corners so the tiles join up
@@ -1990,8 +2150,8 @@ function wrapper() { // wrapper for injection
 			pctx.moveTo(size - 1, size + 1);
 			pctx.lineTo(size + 1, size - 1);
 			pctx.stroke();
-			this.hatchPattern = ctx.createPattern(canvas, "repeat");
-			return this.hatchPattern;
+			this[key] = ctx.createPattern(canvas, "repeat");
+			return this[key];
 		},
 
 		/**
@@ -2223,7 +2383,8 @@ function wrapper() { // wrapper for injection
 			var dialogOpen = $("#MinePredictTool").length > 0;
 			var draft = this.draft;
 			var showDraft = dialogOpen && draft && draft.x != null;
-			if (this.predictions.length == 0 && !showDraft)
+			var active = this.activePredictions();
+			if (active.predictions.length == 0 && !showDraft)
 				return;
 
 			var map = vgap.map;
@@ -2231,8 +2392,9 @@ function wrapper() { // wrapper for injection
 				ctx = map.ctx;
 			ctx.save();
 
-			//Hide Minefields hides the predicted fields too (the pending laying's crosshair stays so the dialog is usable)
-			if (this.predictions.length > 0 && !this.hideMinefields) {
+			//Hide Minefields hides the predicted fields too (the pending laying's crosshair stays so the dialog is usable).
+			//The pending laying is simulated with the laid predictions and its field drawn fainter with a dashed edge.
+			if (active.predictions.length > 0 && !this.hideMinefields) {
 				var sim = this.getPredictedSimulation();
 				//other players' fields the predicted fields collide with: their size before and after the collision
 				for (var i = 0; i < sim.collided.length; i++)
@@ -2244,10 +2406,10 @@ function wrapper() { // wrapper for injection
 					var sy = map.screenY(field.y);
 
 					if (field.finalRadius > 0) {
-						ctx.fillStyle = this.getHatchPattern(ctx);
+						ctx.fillStyle = this.getHatchPattern(ctx, field.hasPreview);
 						ctx.strokeStyle = colorToRGBA(this.predictColor, 0.9);
 						ctx.lineWidth = 1.5;
-						ctx.setLineDash([]);
+						ctx.setLineDash(field.hasPreview ? [6, 4] : []);
 						ctx.beginPath();
 						ctx.arc(sx, sy, field.finalRadius * map.zoom, 0, Math.PI * 2, false);
 						ctx.closePath();
@@ -2284,18 +2446,6 @@ function wrapper() { // wrapper for injection
 				ctx.moveTo(px, py - 8);
 				ctx.lineTo(px, py + 8);
 				ctx.stroke();
-
-				if (draft.torps > 0 && !this.hideMinefields) {
-					var withDraft = this.predictionsWithDraft();
-					var o = this.simulateLaying(withDraft.predictions, true).results[withDraft.index];
-					ctx.lineWidth = 1;
-					ctx.setLineDash([2, 3]);
-					ctx.strokeStyle = colorToRGBA(this.predictColor, 0.8);
-					ctx.beginPath();
-					ctx.arc(map.screenX(o.field.x), map.screenY(o.field.y), Math.max(0, o.field.finalRadius) * map.zoom, 0, Math.PI * 2, false);
-					ctx.stroke();
-					ctx.setLineDash([]);
-				}
 			}
 			ctx.restore();
 		}
@@ -2385,7 +2535,7 @@ function wrapper() { // wrapper for injection
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		var found = plugin.oldMinefieldsAt.apply(this, arguments);
 		plugin.checkTurn();
-		if (vgap.editmode || plugin.hideMinefields || plugin.predictions.length == 0)
+		if (vgap.editmode || plugin.hideMinefields || plugin.activePredictions().predictions.length == 0)
 			return found;
 		try {
 			var sim = plugin.getPredictedSimulation();
@@ -2490,6 +2640,7 @@ function wrapper() { // wrapper for injection
 
 		//and closes the mine laying prediction dialog (the predicted fields stay until cleared in the dialog)
 		plugin.pickMode = null;
+		plugin.predictedFieldsCache = null;
 		$("#MinePredictTool").remove();
 		$(".minepredictmenu").removeClass("minepredictactive");
 
