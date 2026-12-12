@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name          Planets.nu - Minefield Layering Plugin
 // @namespace     planetsnu/mineFieldLayering
-// @version       1.0
-// @date          2026-10-18
+// @version       1.2
+// @date          2026-12-12
 // @author        sphere300
 // @description   A map plugin to make mine layering easier to do
 // @include       http://planets.nu/*
@@ -47,12 +47,24 @@ Predictions also feed the Mine Layering overlay.
 While the dialog is open, the laying set up in it is previewed on the map as a fainter hatched circle with a dashed edge,
 simulated together with the laid predictions (replacing the one being edited), so changing the race, mine type, torps
 or location updates it straight away. Its hover panel is marked PREVIEW.
-Sweeping is predicted from ships whose missions you can see (your own and allies sharing updates) and your starbases.
-Other players' missions are hidden, so you can choose to assume that allied ships sweep, and pick races whose ships
+Sweeping is predicted from your own ships on a mine sweep mission and your starbases. Other players' ships (allies
+sharing updates included) only sweep when you choose to assume that allied ships sweep, or pick races whose ships
 are all assumed to sweep (unseen beams count as the best beam, so this is a worst case for the field).
 Your ships whose path crosses a predicted enemy field get a warning like NU's minefield warning, with the odds of
 hitting mines in the predicted fields (ships move after laying, sweeping and decay, so the final field size counts)
 and the combined odds together with the current enemy fields the predictions leave unchanged.
+
+Sweep planning:
+The "Plan Sweepers" button opens a dialog like the mine laying one, where you pick the sweeping race (player), the beam
+type and count (and fighters for the Colonies), where the sweeper is (a grid square or a ship, picked on the map) and
+whose minefields it sweeps: every player except allies by default (same team, or the sweeping race giving them safe
+passage). "Add Sweeper" adds it to this turn's simulation, swept with the host's rules after your ships' sweeping
+(beams sweep 4x normal / 3x web mines, normal fields from 5 ly outside, fighters 20 units each within 100 ly, ion storms
+block beams). A ship given a planned sweep is left out of the visible sweepers so it does not sweep twice.
+A field that loses mines to planned sweepers gets a cyan ring at its size before them with arrows pointing in to its size
+after; planned sweepers show as cyan markers (with a dotted 100 ly ring for fighters). The sweeping feeds the mine laying
+predictions, mines destroy mines and the predicted minefield warnings, and its hover panel shows the predicted loss.
+While the dialog is open the sweeper set up in it is previewed the same way.
 
 Laying estimate:
 The hover panel of a minefield that grew (or appeared) last turn shows how many mines were laid into it and the
@@ -64,6 +76,7 @@ was loaded are used. This needs last turn to have been loaded with the plugin, s
 Change log:
 1.0    Initial release [2026-10-18]
 1.1    Mine laying prediction [2026-11-18]
+1.2    Sweep planning [2026-12-12]
 */
 function wrapper() { // wrapper for injection
 
@@ -72,7 +85,7 @@ function wrapper() { // wrapper for injection
 		return;
 	}
 
-	var plugin_version = 1.1;
+	var plugin_version = 1.2;
 
 	//map button icon: white mine inside a red "no" circle with a slash
 	var hide_mines_icon = "data:image/svg+xml," + encodeURIComponent(
@@ -95,6 +108,18 @@ function wrapper() { // wrapper for injection
 		"<g fill='none' stroke='#FFFFFF' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'>" + predict_mines_arrows + "</g>" +
 		"<circle cx='12' cy='12' r='1.5' fill='#FFFFFF'/>" +
 		"<circle cx='12' cy='12' r='10' fill='none' stroke='#FF2020' stroke-width='1.8'/>" +
+		"</svg>");
+
+	//map button icon: a white mine under a cyan radar sweep inside a cyan circle
+	var plan_sweep_icon = "data:image/svg+xml," + encodeURIComponent(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" +
+		"<path d='M12 12L12 2A10 10 0 0 1 21.51 8.91Z' fill='#40C0FF' fill-opacity='0.45'/>" +
+		"<g stroke='#FFFFFF' stroke-width='1.3' stroke-linecap='round'>" +
+		"<path d='M12 7.5V16.5M7.5 12H16.5M8.8 8.8L15.2 15.2M15.2 8.8L8.8 15.2'/>" +
+		"</g>" +
+		"<circle cx='12' cy='12' r='3' fill='#FFFFFF'/>" +
+		"<path d='M12 12L21.51 8.91' stroke='#40C0FF' stroke-width='1.5' stroke-linecap='round'/>" +
+		"<circle cx='12' cy='12' r='10' fill='none' stroke='#40C0FF' stroke-width='1.8'/>" +
 		"</svg>");
 
 	console.log("MineLayering plugin version: v" + plugin_version);
@@ -132,12 +157,14 @@ function wrapper() { // wrapper for injection
 				vgap.map.addMapTool("<span style=\"color:#FFFF00\">Mine Layering</span>", "ShowMinerals", function () { plugin.toggleOverlay(); });
 				vgap.map.addMapTool("<span style=\"color:#FF2020\">Hide Minefields</span>", "ShowMinerals minehidemenu", function () { plugin.toggleHideMinefields(); });
 				vgap.map.addMapTool("<span style=\"color:#FF2020\">Predict Mine Laying</span>", "ShowMinerals minepredictmenu", function () { plugin.togglePredictDialog(); });
+				vgap.map.addMapTool("<span style=\"color:#40C0FF\">Plan Sweepers</span>", "ShowMinerals minesweepmenu", function () { plugin.toggleSweepDialog(); });
 				return;
 			}
 
 			vgap.map.addMapTool("Minefield Layering", "minelayermenu", function () { plugin.toggleOverlay(); });
 			vgap.map.addMapTool("Hide Minefields", "minehidemenu", function () { plugin.toggleHideMinefields(); });
 			vgap.map.addMapTool("Predict Mine Laying", "minepredictmenu", function () { plugin.togglePredictDialog(); });
+			vgap.map.addMapTool("Plan Sweepers", "minesweepmenu", function () { plugin.toggleSweepDialog(); });
 
 			var head = document.getElementsByTagName('head')[0];
 			if (head) {
@@ -146,6 +173,9 @@ function wrapper() { // wrapper for injection
 				newCss.innerHTML = ".minepredictmenu::before { content: \"\" }";
 				newCss.innerHTML += ".minepredictmenu { background-image: url(\"" + predict_mines_icon + "\") !important; background-repeat: no-repeat !important; background-position: center !important; background-size: 60% !important; }";
 				newCss.innerHTML += ".minepredictmenu.minepredictactive { box-shadow: inset 0 0 0 2px #FF2020 }";
+				newCss.innerHTML += ".minesweepmenu::before { content: \"\" }";
+				newCss.innerHTML += ".minesweepmenu { background-image: url(\"" + plan_sweep_icon + "\") !important; background-repeat: no-repeat !important; background-position: center !important; background-size: 60% !important; }";
+				newCss.innerHTML += ".minesweepmenu.minesweepactive { box-shadow: inset 0 0 0 2px #40C0FF }";
 				newCss.innerHTML += ".minelayermenu::before { content: \"\\f192\"; color: #FFFFFF }";
 				newCss.innerHTML += ".minelayermenu.minelayeractive::before { color: #FFFF00 }";
 				newCss.innerHTML += ".minelayermenu.minelayeractive { box-shadow: inset 0 0 0 2px #FFFF00 }";
@@ -171,6 +201,7 @@ function wrapper() { // wrapper for injection
 			//predictions normally go in under the planets, paths and ships; draw them here if none of those were drawn
 			plugin.drawPredictionsUnderlay(vgap.map.ctx);
 			plugin.refreshDialogOutcome();
+			plugin.refreshSweepDialogOutcome();
 		},
 
 		loadplanet: function () {
@@ -323,11 +354,14 @@ function wrapper() { // wrapper for injection
 			if (!predicted)
 				predicted = vgap.minefields;
 
+			//NU's prediction clones the current fields in order without their ids (new fields come after them), so the
+			//ids are taken back from the current fields by position
 			var fields = [];
 			for (var i = 0; i < predicted.length; i++) {
 				var mf = predicted[i];
 				var units = (mf.units != null) ? mf.units : mf.radius * mf.radius;
-				fields.push({ id: mf.id, ownerid: mf.ownerid, x: mf.x, y: mf.y, isweb: !!mf.isweb, ishidden: !!mf.ishidden, units: units, radius: vgap.minefieldRadius(units) });
+				var id = mf.id != null ? mf.id : (i < vgap.minefields.length ? vgap.minefields[i].id : 0);
+				fields.push({ id: id || 0, ownerid: mf.ownerid, x: mf.x, y: mf.y, isweb: !!mf.isweb, ishidden: !!mf.ishidden, units: units, radius: vgap.minefieldRadius(units) });
 			}
 			return fields;
 		},
@@ -457,8 +491,12 @@ function wrapper() { // wrapper for injection
 		assumeAlliedSweep: false,	//treat allied players' ships with beams as mine sweeping
 		sweepPlayers: {},	//player ids whose ships with beams are all treated as mine sweeping
 		collisionOverrides: {},	//selected race's player id: {player id: true/false} where the user changed whether that player's fields collide
+		sweepPlans: [],		//planned sweepers, swept in order: {ownerId, beams, beamId, fighters, x, y, shipId, locType, label, affects: {player id: true}}
+		sweepDraft: null,	//the sweeper being set up in the sweep dialog, same shape as a plan
+		sweepEditingIndex: null,	//index of the plan loaded into the sweep dialog for updating, null when adding a new one
 		predictColor: "#FF2020",
 		collisionColor: "#FFA020",	//mines lost to mines destroy mines
+		sweepColor: "#40C0FF",	//mines lost to planned sweepers
 		hatchPattern: null,
 		previewHatchPattern: null,
 		shipPickPixels: 16,	//how close to a ship (in screen pixels) a click must be to pick it
@@ -471,31 +509,40 @@ function wrapper() { // wrapper for injection
 			var css = document.createElement('style');
 			css.type = "text/css";
 			css.innerHTML =
-				"#MinePredictTool { position: absolute; top: 60px; right: 60px; z-index: 100; width: 270px; padding: 8px 10px; background: rgba(0,0,0,0.85); border: 1px solid #FF2020; border-radius: 4px; color: #FFFFFF; font-size: 12px; line-height: 1.4; }" +
-				"#MinePredictTool .mpt-title { color: #FF4040; font-weight: bold; margin-bottom: 6px; }" +
-				"#MinePredictTool .mpt-close { position: absolute; top: 4px; right: 8px; cursor: pointer; color: #AAAAAA; }" +
-				"#MinePredictTool .mpt-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }" +
-				"#MinePredictTool .mpt-row > label:first-child { width: 62px; flex: none; color: #CCCCCC; }" +
-				"#MinePredictTool select, #MinePredictTool input[type=number] { flex: 1; min-width: 0; background: #222222; color: #FFFFFF; border: 1px solid #555555; padding: 1px 2px; font-size: 12px; }" +
-				"#MinePredictTool button { background: #333333; color: #FFFFFF; border: 1px solid #777777; border-radius: 3px; padding: 2px 8px; cursor: pointer; font-size: 12px; }" +
-				"#MinePredictTool button:disabled { opacity: 0.4; cursor: default; }" +
-				"#MinePredictTool button.mpt-picking { border-color: #FF2020; color: #FF6060; }" +
-				"#MinePredictTool button.mpt-lay { border-color: #FF2020; }" +
-				"#MinePredictTool .mpt-loc { color: #FFFF80; margin: 2px 0 4px 68px; min-height: 1.4em; }" +
-				"#MinePredictTool .mpt-info { color: #DDDDDD; border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; min-height: 2.8em; }" +
-				"#MinePredictTool .mpt-list { border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; max-height: 150px; overflow-y: auto; }" +
-				"#MinePredictTool .mpt-item { display: flex; justify-content: space-between; gap: 6px; }" +
-				"#MinePredictTool .mpt-item a { color: #FF6060; cursor: pointer; }" +
-				"#MinePredictTool .mpt-edit { cursor: pointer; }" +
-				"#MinePredictTool .mpt-edit:hover { color: #FFFF80; }" +
-				"#MinePredictTool .mpt-item.mpt-editing { background: rgba(255,32,32,0.25); }" +
-				"#MinePredictTool .mpt-cancel { display: none; }" +
-				"#MinePredictTool .mpt-sweepdrop { position: relative; flex: 1; min-width: 0; }" +
-				"#MinePredictTool .mpt-dropbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #222222; border-color: #555555; padding: 1px 4px; }" +
-				"#MinePredictTool .mpt-sweeplist { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 1; max-height: 180px; overflow-y: auto; background: #111111; border: 1px solid #555555; padding: 2px 4px; }" +
-				"#MinePredictTool .mpt-sweeplist label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: #DDDDDD; padding: 1px 0; }" +
-				"#MinePredictTool .mpt-sweeplist label:hover { background: #333333; }" +
-				"#MinePredictTool .mpt-sweeplist .mpt-allied { color: #80C0FF; }";
+				".mpt-tool { position: absolute; top: 60px; right: 60px; z-index: 100; width: 270px; padding: 8px 10px; background: rgba(0,0,0,0.85); border: 1px solid #FF2020; border-radius: 4px; color: #FFFFFF; font-size: 12px; line-height: 1.4; }" +
+				".mpt-tool .mpt-title { color: #FF4040; font-weight: bold; margin-bottom: 6px; }" +
+				".mpt-tool .mpt-close { position: absolute; top: 4px; right: 8px; cursor: pointer; color: #AAAAAA; }" +
+				".mpt-tool .mpt-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }" +
+				".mpt-tool .mpt-row > label:first-child { width: 62px; flex: none; color: #CCCCCC; }" +
+				".mpt-tool select, .mpt-tool input[type=number] { flex: 1; min-width: 0; background: #222222; color: #FFFFFF; border: 1px solid #555555; padding: 1px 2px; font-size: 12px; }" +
+				".mpt-tool button { background: #333333; color: #FFFFFF; border: 1px solid #777777; border-radius: 3px; padding: 2px 8px; cursor: pointer; font-size: 12px; }" +
+				".mpt-tool button:disabled { opacity: 0.4; cursor: default; }" +
+				".mpt-tool button.mpt-picking { border-color: #FF2020; color: #FF6060; }" +
+				".mpt-tool button.mpt-lay { border-color: #FF2020; }" +
+				".mpt-tool .mpt-loc { color: #FFFF80; margin: 2px 0 4px 68px; min-height: 1.4em; }" +
+				".mpt-tool .mpt-info { color: #DDDDDD; border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; min-height: 2.8em; }" +
+				".mpt-tool .mpt-list { border-top: 1px solid #444444; margin-top: 6px; padding-top: 4px; max-height: 150px; overflow-y: auto; }" +
+				".mpt-tool .mpt-item { display: flex; justify-content: space-between; gap: 6px; }" +
+				".mpt-tool .mpt-item a { color: #FF6060; cursor: pointer; }" +
+				".mpt-tool .mpt-edit { cursor: pointer; }" +
+				".mpt-tool .mpt-edit:hover { color: #FFFF80; }" +
+				".mpt-tool .mpt-item.mpt-editing { background: rgba(255,32,32,0.25); }" +
+				".mpt-tool .mpt-cancel { display: none; }" +
+				".mpt-tool .mpt-sweepdrop { position: relative; flex: 1; min-width: 0; }" +
+				".mpt-tool .mpt-dropbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #222222; border-color: #555555; padding: 1px 4px; }" +
+				".mpt-tool .mpt-sweeplist { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 1; max-height: 180px; overflow-y: auto; background: #111111; border: 1px solid #555555; padding: 2px 4px; }" +
+				".mpt-tool .mpt-sweeplist label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: #DDDDDD; padding: 1px 0; }" +
+				".mpt-tool .mpt-sweeplist label:hover { background: #333333; }" +
+				".mpt-tool .mpt-sweeplist .mpt-allied { color: #80C0FF; }" +
+				//the sweep planning dialog is cyan where the laying one is red
+				"#MineSweepTool { border-color: #40C0FF; }" +
+				"#MineSweepTool .mpt-title { color: #60D0FF; }" +
+				"#MineSweepTool button.mpt-picking { border-color: #40C0FF; color: #80D8FF; }" +
+				"#MineSweepTool button.mpt-lay { border-color: #40C0FF; }" +
+				"#MineSweepTool .mpt-item a { color: #60D0FF; }" +
+				"#MineSweepTool .mpt-item.mpt-editing { background: rgba(64,192,255,0.25); }" +
+				"#MineSweepTool .mpt-sweeplist .mpt-allied { color: #80FF80; }" +
+				".mpt-tool option.mpt-disabled { color: #777777; }";
 			head.appendChild(css);
 		},
 
@@ -532,11 +579,14 @@ function wrapper() { // wrapper for injection
 			}
 
 			if (this.predictionsTurn != null)
-				this.turnPredictions[this.predictionsTurn] = { predictions: this.predictions, draft: this.draft };
+				this.turnPredictions[this.predictionsTurn] = { predictions: this.predictions, draft: this.draft, sweepPlans: this.sweepPlans, sweepDraft: this.sweepDraft };
 			var stored = this.turnPredictions[key];
 			this.predictions = this.forTurn(stored ? stored.predictions : this.loadSavedPredictions(key), key);
 			this.draft = stored ? stored.draft : null;
 			this.editingIndex = null;
+			this.sweepPlans = this.forTurn(stored ? stored.sweepPlans : this.loadSavedSweeps(key), key);
+			this.sweepDraft = stored ? stored.sweepDraft : null;
+			this.sweepEditingIndex = null;
 			this.predictionsTurn = key;
 			this.predictedFieldsCache = null;
 			this.spanCache = null;
@@ -549,9 +599,14 @@ function wrapper() { // wrapper for injection
 					this.draft = this.newDraft();
 				this.updateDialog();
 			}
+			if ($("#MineSweepTool").length) {
+				if (!this.sweepDraft)
+					this.sweepDraft = this.newSweepDraft();
+				this.updateSweepDialog();
+			}
 		},
 
-		storageKey: "mineLayeringPlugin.predictions",	//localStorage item: {"game:turn": {saved, predictions}}
+		storageKey: "mineLayeringPlugin.predictions",	//localStorage item: {"game:turn": {saved, predictions, sweeps}}
 		storageDays: 60,	//saved predictions older than this are dropped
 
 		/**
@@ -572,6 +627,11 @@ function wrapper() { // wrapper for injection
 			return (entry && entry.predictions instanceof Array) ? entry.predictions : [];
 		},
 
+		loadSavedSweeps: function (key) {
+			var entry = this.readSavedPredictions()[key];
+			return (entry && entry.sweeps instanceof Array) ? entry.sweeps : [];
+		},
+
 		/**
 		 * Save the current turn's predictions, dropping old turns' entries
 		 */
@@ -581,8 +641,9 @@ function wrapper() { // wrapper for injection
 			try {
 				var all = this.readSavedPredictions();
 				var predictions = this.forTurn(this.predictions, this.predictionsTurn);
-				if (predictions.length > 0)
-					all[this.predictionsTurn] = { saved: Date.now(), predictions: predictions };
+				var sweeps = this.forTurn(this.sweepPlans, this.predictionsTurn);
+				if (predictions.length > 0 || sweeps.length > 0)
+					all[this.predictionsTurn] = { saved: Date.now(), predictions: predictions, sweeps: sweeps };
 				else
 					delete all[this.predictionsTurn];
 				var cutoff = Date.now() - this.storageDays * 24 * 60 * 60 * 1000;
@@ -956,8 +1017,9 @@ function wrapper() { // wrapper for injection
 			this.pickMode = null;
 			this.predictedFieldsCache = null;	//the preview goes with the dialog
 			$("body").css("cursor", "");
-			$("#MinePredictTool").remove();
+			$("#MinePredictTool, #MineSweepTool").remove();
 			$(".minepredictmenu").removeClass("minepredictactive");
+			$(".minesweepmenu").removeClass("minesweepactive");
 		},
 
 		closePredictDialog: function () {
@@ -965,6 +1027,24 @@ function wrapper() { // wrapper for injection
 			$("#MinePredictTool").remove();
 			$(".minepredictmenu").removeClass("minepredictactive");
 			vgap.map.draw();
+		},
+
+		toggleSweepDialog: function () {
+			if ($("#MineSweepTool").length)
+				this.closeSweepDialog();
+			else
+				this.showSweepDialog();
+		},
+
+		closeSweepDialog: function () {
+			this.setPickMode(null);
+			$("#MineSweepTool").remove();
+			$(".minesweepmenu").removeClass("minesweepactive");
+			vgap.map.draw();
+		},
+
+		sweepDialogOpen: function () {
+			return $("#MineSweepTool").length > 0;
 		},
 
 		raceOf: function (playerId) {
@@ -1073,11 +1153,12 @@ function wrapper() { // wrapper for injection
 
 		showPredictDialog: function () {
 			var plugin = this;
-			$("#MinePredictTool").remove();
+			//one dialog at a time, as they share the map picking
+			this.dismissPredictDialog();
 			if (!this.draft)
 				this.draft = this.newDraft();
 
-			var tool = $("<div id='MinePredictTool'></div>");
+			var tool = $("<div id='MinePredictTool' class='mpt-tool'></div>");
 			$("<div class='mpt-title'>Predict Mine Laying</div>").appendTo(tool);
 			$("<span class='mpt-close' title='Close'>&#x2715;</span>").appendTo(tool).on("click", function () { plugin.closePredictDialog(); });
 
@@ -1423,6 +1504,7 @@ function wrapper() { // wrapper for injection
 			this.pickMode = mode;
 			$("body").css("cursor", mode ? "crosshair" : "");
 			this.updateDialog();
+			this.updateSweepDialog();
 		},
 
 		/**
@@ -1450,6 +1532,9 @@ function wrapper() { // wrapper for injection
 		 * Select the ship nearest to the click, if one is close enough on screen. Otherwise nothing is selected.
 		 */
 		pickShip: function (mx, my) {
+			var sweeping = this.sweepDialogOpen();
+			//on a tie prefer a ship that can do the job: torpedos to lay, beams to sweep
+			var able = function (s) { return sweeping ? s.beams > 0 : s.torps > 0; };
 			var maxDist = this.shipPickPixels / vgap.map.zoom;
 			var best = null;
 			var bestDist = Infinity;
@@ -1458,14 +1543,13 @@ function wrapper() { // wrapper for injection
 				if (s.id <= 0)
 					continue;
 				var dist = Math.dist(mx, my, s.x, s.y);
-				//on a tie prefer a ship carrying torpedos
-				if (dist <= maxDist && (dist < bestDist || (dist == bestDist && s.torps > 0 && !(best.torps > 0)))) {
+				if (dist <= maxDist && (dist < bestDist || (dist == bestDist && able(s) && !able(best)))) {
 					best = s;
 					bestDist = dist;
 				}
 			}
 
-			var draft = this.draft;
+			var draft = sweeping ? this.sweepDraft : this.draft;
 			draft.shipChoices = [];
 			if (!best) {
 				draft.x = null;
@@ -1481,7 +1565,42 @@ function wrapper() { // wrapper for injection
 				if (s.id > 0 && s.x == best.x && s.y == best.y)
 					draft.shipChoices.push(s.id);
 			}
-			this.useShip(best);
+			if (sweeping) {
+				//a ship that already sweeps cannot be planned again: take the next one on the square that does not,
+				//preferring one with beams
+				if (this.sweepingReason(best)) {
+					var plugin = this;
+					var free = draft.shipChoices.map(function (id) { return vgap.getShip(id); })
+						.filter(function (s) { return s && !plugin.sweepingReason(s); });
+					free.sort(function (a, b) { return (b.beams > 0 ? 1 : 0) - (a.beams > 0 ? 1 : 0); });
+					if (free.length == 0) {
+						draft.x = null;
+						draft.y = null;
+						draft.shipId = 0;
+						draft.label = "";
+						draft.sweepNote = "<span style='color: #FFB000'>Every ship there is already sweeping</span>";
+						return;
+					}
+					best = free[0];
+				}
+				this.useSweepShip(best);
+			}
+			else
+				this.useShip(best);
+		},
+
+		/**
+		 * Why a ship already sweeps this turn, or null: it has a planned sweep (other than the one being edited), or it
+		 * is your ship on a Mine Sweep mission, which the simulation already sweeps with
+		 */
+		sweepingReason: function (ship) {
+			for (var i = 0; i < this.sweepPlans.length; i++) {
+				if (i !== this.sweepEditingIndex && this.sweepPlans[i].shipId == ship.id)
+					return "planned";
+			}
+			if (ship.ownerid == vgap.player.id && ship.mission == 1 && ship.neutronium > 0 && (ship.beams > 0 || (this.raceOf(ship.ownerid) == 11 && ship.bays > 0 && ship.ammo > 0)))
+				return "on Mine Sweep";
+			return null;
 		},
 
 		shipLabel: function (ship) {
@@ -1602,10 +1721,11 @@ function wrapper() { // wrapper for injection
 				planet = vgap.planetAt(x, y);
 			}
 
-			var draft = this.draft;
+			var draft = this.sweepDialogOpen() ? this.sweepDraft : this.draft;
 			draft.shipId = 0;
 			draft.shipChoices = [];
 			draft.torpsNote = "";
+			draft.sweepNote = "";
 			draft.locType = "square";
 			if (planet) {
 				draft.x = planet.x;
@@ -1698,6 +1818,454 @@ function wrapper() { // wrapper for injection
 			vgap.map.draw();
 		},
 
+		/***************************************************************************************
+		 * Sweep planning
+		 ***************************************************************************************/
+
+		/**
+		 * By default a sweeper sweeps every other player's fields except those it would not sweep for being allied:
+		 * same team, or the sweeping race gives them safe passage
+		 */
+		sweepAffectDefault: function (ownerId, playerId) {
+			return playerId != ownerId && !this.sameTeam(ownerId, playerId) && !this.safePassage(ownerId, playerId);
+		},
+
+		defaultSweepAffects: function (ownerId) {
+			var affects = {};
+			for (var i = 0; i < vgap.players.length; i++) {
+				var id = vgap.players[i].id;
+				if (this.sweepAffectDefault(ownerId, id))
+					affects[id] = true;
+			}
+			return affects;
+		},
+
+		bestBeamId: function () {
+			var beamId = 1;
+			for (var i = 0; i < (vgap.beams || []).length; i++)
+				beamId = Math.max(beamId, vgap.beams[i].id);
+			return Math.min(beamId, 10);
+		},
+
+		newSweepDraft: function (ownerId) {
+			ownerId = ownerId > 0 ? ownerId : vgap.player.id;
+			return { ownerId: ownerId, beams: 4, beamId: this.bestBeamId(), fighters: 0, x: null, y: null, shipId: 0, locType: "square", label: "", sweepNote: "", affects: this.defaultSweepAffects(ownerId) };
+		},
+
+		showSweepDialog: function () {
+			var plugin = this;
+			//one dialog at a time, as they share the map picking
+			this.dismissPredictDialog();
+			if (!this.sweepDraft)
+				this.sweepDraft = this.newSweepDraft();
+
+			var tool = $("<div id='MineSweepTool' class='mpt-tool'></div>");
+			$("<div class='mpt-title'>Plan Sweepers</div>").appendTo(tool);
+			$("<span class='mpt-close' title='Close'>&#x2715;</span>").appendTo(tool).on("click", function () { plugin.closeSweepDialog(); });
+
+			var row = $("<div class='mpt-row'><label>Race</label></div>").appendTo(tool);
+			var ownerSelect = $("<select class='mps-owner'></select>").appendTo(row);
+			for (var i = 0; i < vgap.players.length; i++) {
+				var p = vgap.players[i];
+				$("<option></option>").val(p.id).text(this.raceName(p.id) + " - " + p.username + (p.id == vgap.player.id ? " (you)" : "")).appendTo(ownerSelect);
+			}
+
+			row = $("<div class='mpt-row'><label>Beams</label></div>").appendTo(tool);
+			$("<input type='number' class='mps-beams' min='0' step='1' style='flex: 0 0 60px'/>").appendTo(row);
+			var beamSelect = $("<select class='mps-beam'></select>").appendTo(row);
+			for (var b = 0; b < (vgap.beams || []).length; b++) {
+				var beam = vgap.beams[b];
+				$("<option></option>").val(beam.id).text(beam.name + " (" + (beam.id * beam.id * 4) + "/beam)").appendTo(beamSelect);
+			}
+
+			//colonial fighters sweep 20 normal mines each, from up to 100 ly outside the field
+			row = $("<div class='mpt-row mps-fighterrow'><label>Fighters</label></div>").appendTo(tool);
+			$("<input type='number' class='mps-fighters' min='0' step='1' style='flex: 0 0 60px'/>").appendTo(row);
+			$("<span style='color: #AAAAAA'>20 mines each, 100 ly reach</span>").appendTo(row);
+
+			row = $("<div class='mpt-row'><label>Sweep at</label></div>").appendTo(tool);
+			$("<button class='mpt-pick-square' title='Click a grid square on the map'>Square</button>").appendTo(row).on("click", function () { plugin.setPickMode(plugin.pickMode == "square" ? null : "square"); });
+			$("<button class='mpt-pick-ship' title='Click a ship on the map'>Ship</button>").appendTo(row).on("click", function () { plugin.setPickMode(plugin.pickMode == "ship" ? null : "ship"); });
+			$("<div class='mpt-loc'></div>").appendTo(tool);
+
+			//multi select drop down of whose minefields the sweeper sweeps: everyone but allies by default
+			row = $("<div class='mpt-row'><label>Sweeps</label></div>").appendTo(tool);
+			var drop = $("<div class='mpt-sweepdrop'></div>").appendTo(row);
+			$("<button class='mpt-dropbtn mps-affectbtn' title='Players whose minefields this sweeper sweeps'></button>").appendTo(drop)
+				.on("click", function () { drop.find(".mpt-sweeplist").toggle(); });
+			var list = $("<div class='mpt-sweeplist'></div>").appendTo(drop);
+			for (var i = 0; i < vgap.players.length; i++) {
+				var p = vgap.players[i];
+				$("<label></label>")
+					.append($("<input type='checkbox' class='mps-affect'/>").attr("data-id", p.id))
+					.append(document.createTextNode(" " + this.raceName(p.id) + " (" + p.username + ")" + (p.id == vgap.player.id ? " (you)" : "")))
+					.append($("<span class='mpt-allied'></span>"))
+					.appendTo(list);
+			}
+
+			//clicking elsewhere in the dialog closes the list
+			tool.on("click", function (e) {
+				var inside = $(e.target).closest(".mpt-sweepdrop");
+				tool.find(".mpt-sweeplist").not(inside.find(".mpt-sweeplist")).hide();
+			});
+
+			$("<div class='mpt-info'></div>").appendTo(tool);
+
+			row = $("<div class='mpt-row' style='justify-content: flex-end; margin-top: 6px'></div>").appendTo(tool);
+			$("<button class='mpt-cancel'>Cancel Edit</button>").appendTo(row).on("click", function () { plugin.resetSweepDraft(); });
+			$("<button class='mpt-clear'>Clear All</button>").appendTo(row).on("click", function () { plugin.clearSweepPlans(); });
+			$("<button class='mpt-lay'>Add Sweeper</button>").appendTo(row).on("click", function () { plugin.addSweepPlan(); });
+
+			$("<div class='mpt-list'></div>").appendTo(tool);
+
+			tool.on("change input", "select:not(.mpt-shipchoice), input", function () { plugin.readSweepDialog(); });
+			tool.on("change", ".mpt-shipchoice", function () {
+				var ship = vgap.getShip(parseInt($(this).val()));
+				if (ship) {
+					plugin.useSweepShip(ship);
+					plugin.updateSweepDialog();
+					vgap.map.draw();
+				}
+			});
+			tool.on("click", ".mpt-remove", function () { plugin.removeSweepPlan(parseInt($(this).attr("data-index"))); });
+			tool.on("click", ".mpt-edit", function () { plugin.editSweepPlan(parseInt($(this).attr("data-index"))); });
+
+			//keep interaction with the dialog from reaching the starmap and the NU hotkeys
+			tool.on("mousedown mouseup mousemove click touchstart touchend touchmove keydown keyup keypress wheel", function (e) { e.stopPropagation(); });
+
+			tool.appendTo("#PlanetsContainer");
+			$(".minesweepmenu").addClass("minesweepactive");
+			this.updateSweepDialog();
+			vgap.map.draw();
+		},
+
+		/**
+		 * Copy the sweep dialog inputs into the sweep draft. A new race gets its own default players to sweep.
+		 */
+		readSweepDialog: function () {
+			var tool = $("#MineSweepTool");
+			var d = this.sweepDraft;
+			var oldOwnerId = d.ownerId;
+			d.ownerId = parseInt(tool.find(".mps-owner").val());
+			d.beams = Math.max(0, parseInt(tool.find(".mps-beams").val()) || 0);
+			d.beamId = parseInt(tool.find(".mps-beam").val()) || 1;
+			d.fighters = this.raceOf(d.ownerId) == 11 ? Math.max(0, parseInt(tool.find(".mps-fighters").val()) || 0) : 0;
+			if (d.ownerId != oldOwnerId)
+				d.affects = this.defaultSweepAffects(d.ownerId);
+			else {
+				var affects = {};
+				tool.find(".mps-affect:checked").each(function () {
+					var id = parseInt($(this).attr("data-id"));
+					if (id != d.ownerId)
+						affects[id] = true;
+				});
+				d.affects = affects;
+			}
+			this.updateSweepDialog(true);
+			vgap.map.draw();
+		},
+
+		/**
+		 * Summary of the swept players for the drop down button
+		 */
+		describeSweepAffects: function (d) {
+			var on = [], off = [];
+			for (var i = 0; i < vgap.players.length; i++) {
+				var id = vgap.players[i].id;
+				if (id == d.ownerId)
+					continue;
+				(d.affects && d.affects[id] ? on : off).push(this.raceName(id));
+			}
+			if (on.length == 0)
+				return "Nobody ▾";
+			return (off.length == 0 ? "Everyone" : off.length < on.length ? "All except " + off.join(", ") : on.join(", ")) + " ▾";
+		},
+
+		/**
+		 * Show the sweep draft, its predicted result and the added sweepers in the sweep dialog
+		 * @param fromInput  true when called from an input change, so the inputs are not rewritten while typing
+		 */
+		updateSweepDialog: function (fromInput) {
+			var tool = $("#MineSweepTool");
+			if (!tool.length)
+				return;
+			var plugin = this;
+			var d = this.sweepDraft;
+			var isColonial = this.raceOf(d.ownerId) == 11;
+
+			if (!fromInput) {
+				tool.find(".mps-owner").val(d.ownerId);
+				tool.find(".mps-beams").val(d.beams);
+				tool.find(".mps-beam").val(d.beamId);
+				tool.find(".mps-fighters").val(d.fighters);
+			}
+			tool.find(".mps-fighterrow").toggle(isColonial);
+
+			//checkboxes are not typed into, so they always show the draft; the sweeping race itself is never swept
+			tool.find(".mps-affect").each(function () {
+				var id = parseInt($(this).attr("data-id"));
+				$(this).prop("checked", !!(d.affects && d.affects[id]));
+				$(this).closest("label").toggle(id != d.ownerId);
+				$(this).siblings(".mpt-allied").text(!plugin.sweepAffectDefault(d.ownerId, id) ? " (allied)" : "");
+			});
+			tool.find(".mps-affectbtn").text(this.describeSweepAffects(d));
+
+			tool.find(".mpt-pick-square").toggleClass("mpt-picking", this.pickMode == "square");
+			tool.find(".mpt-pick-ship").toggleClass("mpt-picking", this.pickMode == "ship");
+
+			var loc = tool.find(".mpt-loc");
+			if (this.pickMode == "square")
+				loc.text("Click a square on the map...");
+			else if (this.pickMode == "ship")
+				loc.text("Click a ship on the map...");
+			else if (d.locType == "ship" && d.shipChoices && d.shipChoices.length > 1) {
+				//several ships on the square: let the user choose which one sweeps
+				loc.empty();
+				var select = $("<select class='mpt-shipchoice' style='width: 100%'></select>").appendTo(loc);
+				for (var i = 0; i < d.shipChoices.length; i++) {
+					var ship = vgap.getShip(d.shipChoices[i]);
+					if (!ship)
+						continue;
+					var beamText = ship.beams > 0 ? " - " + ship.beams + " beams" : "";
+					//ships already sweeping are greyed out and cannot be chosen (the selected one stays enabled)
+					var reason = ship.id != d.shipId ? this.sweepingReason(ship) : null;
+					$("<option></option>").val(ship.id).text(this.shipLabel(ship) + beamText + (reason ? " (" + reason + ")" : ""))
+						.prop("disabled", !!reason).toggleClass("mpt-disabled", !!reason).appendTo(select);
+				}
+				select.val(d.shipId);
+			}
+			else
+				loc.text(d.x == null ? "Nothing selected" : d.label);
+			if (!this.pickMode && d.sweepNote)
+				$("<div style='color: #AAAAAA'></div>").html(d.sweepNote).appendTo(loc);
+
+			this.refreshSweepDialogOutcome();
+		},
+
+		/**
+		 * Recalculate the sweep draft's predicted result and the added sweepers list. Called on every map draw too.
+		 */
+		refreshSweepDialogOutcome: function () {
+			var tool = $("#MineSweepTool");
+			if (!tool.length)
+				return;
+			this.checkTurn();
+			var d = this.sweepDraft;
+			var valid = d.x != null && (d.beams > 0 || d.fighters > 0);
+			var editing = this.sweepEditingIndex != null;
+			tool.find(".mpt-lay").prop("disabled", !valid).text(editing ? "Update Sweeper" : "Add Sweeper");
+			tool.find(".mpt-cancel").toggle(editing);
+			tool.find(".mpt-clear").prop("disabled", this.sweepPlans.length == 0);
+			tool.find(".mpt-title").text(editing ? "Plan Sweepers - editing #" + (this.sweepEditingIndex + 1) : "Plan Sweepers");
+
+			var info = tool.find(".mpt-info");
+			if (!valid)
+				info.text(d.x == null ? "Choose a square or ship to sweep from." : "Enter how many beams" + (this.raceOf(d.ownerId) == 11 ? " or fighters" : "") + " sweep.");
+			else {
+				var withDraft = this.sweepPlansWithDraft();
+				var sim = this.simulateLaying(this.predictions, true, withDraft.plans);
+				info.html(this.describeSweepOutcome(d, sim.sweepResults[withDraft.index], sim.fields, withDraft.index));
+			}
+
+			var list = tool.find(".mpt-list").empty().toggle(this.sweepPlans.length > 0);
+			if (this.sweepPlans.length == 0)
+				return;
+			var results = this.simulateLaying(this.predictions, true, this.sweepPlans).sweepResults;
+			for (var i = 0; i < this.sweepPlans.length; i++) {
+				var p = this.sweepPlans[i];
+				var swept = 0;
+				(results[i] || []).forEach(function (h) { swept += h.units; });
+				var weapons = [];
+				if (p.beams > 0) {
+					var beam = vgap.getBeam(p.beamId);
+					weapons.push(p.beams + " x " + (beam ? beam.name : "beam " + p.beamId));
+				}
+				if (this.planSweeper(p).fighters > 0)
+					weapons.push(p.fighters + " fighters");
+				var text = (i + 1) + ". " + this.raceName(p.ownerId) + ": " + weapons.join(" + ") + " at " + p.label + " &rarr; " + swept + " swept";
+				var item = $("<div class='mpt-item'></div>").toggleClass("mpt-editing", i === this.sweepEditingIndex).appendTo(list);
+				$("<span class='mpt-edit' title='Load into the dialog to change it'></span>").html(text).attr("data-index", i).appendTo(item);
+				$("<a class='mpt-remove' title='Remove'>&#x2715;</a>").attr("data-index", i).appendTo(item);
+			}
+		},
+
+		/**
+		 * What a sweeper can sweep, and what it sweeps this turn
+		 * @param hits  [{field, units}] from simulateLaying's sweepResults
+		 */
+		describeSweepOutcome: function (d, hits, simFields, planIndex) {
+			var rates = [];
+			if (d.beams > 0)
+				rates.push((d.beamId * d.beamId * d.beams * 4) + " mines (" + (d.beamId * d.beamId * d.beams * 3) + " web) by beams");
+			var fighters = this.planSweeper(d).fighters;
+			if (fighters > 0)
+				rates.push((fighters * 20) + " normal mines by fighters");
+			var html = "Sweeps up to " + rates.join(", ");
+			if (!hits || hits.length == 0)
+				return html + "<br/><span style='color: #FFB000'>Sweeps nothing: " + this.explainNoSweep(d, simFields, planIndex) + "</span>";
+			var total = 0;
+			for (var i = 0; i < hits.length; i++) {
+				var f = hits[i].field;
+				total += hits[i].units;
+				html += "<br/><span style='color: " + this.sweepColor + "'>" + this.raceName(f.ownerid) + (f.isweb ? " web" : "") + " field at (" + f.x + ", " + f.y + "): -" + hits[i].units +
+					" &rarr; " + (f.finalUnits > 0 ? f.finalRadius + " ly" : "destroyed") + "</span>";
+			}
+			if (hits.length > 1)
+				html += "<br/>" + total + " mines swept in all";
+			return html;
+		},
+
+		/**
+		 * Why a sweeper sweeps nothing, from the nearest other player's field (by distance to its edge)
+		 */
+		explainNoSweep: function (d, simFields, planIndex) {
+			var sw = this.planSweeper(d);
+			var fields = simFields || this.getThisTurnMinefields([]);
+			var best = null, bestOutside = Infinity;
+			for (var i = 0; i < fields.length; i++) {
+				var f = fields[i];
+				if (f.ownerid == sw.ownerId || !(f.units > 0))
+					continue;
+				var outside = Math.floor(this.distance(sw.x, sw.y, f.x, f.y) - f.radius);
+				if (outside < bestOutside) {
+					best = f;
+					bestOutside = outside;
+				}
+			}
+			if (!best)
+				return "no other player's minefield is known.";
+			var where = this.raceName(best.ownerid) + (best.isweb ? " web" : "") + " field at (" + best.x + ", " + best.y + "), radius " + best.radius + " (" + best.units + " mines)";
+			if (best.ishidden)
+				return "the nearest, " + where + ", is hidden and cannot be swept.";
+			if (!sw.affects[best.ownerid])
+				return "the nearest, " + where + ", belongs to " + this.raceName(best.ownerid) + ", who is not ticked in Sweeps.";
+			if (this.raceOf(sw.ownerId) == 12 && this.raceOf(best.ownerid) == 12)
+				return "Horwasp do not sweep Horwasp mines.";
+
+			//the field as this sweeper finds it in host order, after the sweepers before it
+			var check = best.planChecks && best.planChecks[planIndex];
+			var earlier = check ? check.earlier : [];
+			var sweptBefore = earlier.reduce(function (t, o) { return t + o.units; }, 0);
+			var by = earlier.map(function (o) { return o.label + " (-" + o.units + ")"; }).join(", ");
+			if (check && check.units <= 0)
+				return "the nearest, " + where + ", is fully swept before this sweeper's turn by " + by + ".";
+			var radius = check ? check.radius : best.radius;
+			var outsideNow = Math.floor(this.distance(sw.x, sw.y, best.x, best.y) - radius);
+			var reach = best.isweb ? 0 : 5;
+			var fighterReach = sw.fighters > 0 && !best.isweb && !this.hasAdvantage(best.ownerid, 70);
+			var reachText = "beams reach " + (best.isweb ? "web fields only from inside" : "5 ly outside") + (sw.fighters > 0 ? ", fighters 100 ly (normal fields only)" : "");
+			if (outsideNow > reach && !(fighterReach && outsideNow <= 100)) {
+				if (sweptBefore > 0 && bestOutside <= reach)
+					return "the nearest, " + where + ", is in reach now, but " + by + " sweep first (host order is by ship id), shrinking it to radius " + radius +
+						", which leaves this sweeper " + outsideNow + " ly outside its edge; " + reachText + ".";
+				return "the nearest, " + where + ", is " + outsideNow + " ly outside its edge; " + reachText + ".";
+			}
+			if (sw.beams > 0 && this.insideIonStorm(best) && !fighterReach)
+				return "the nearest, " + where + ", is in an ion storm, which blocks beam sweeping.";
+			return "the nearest, " + where + ", is in reach (" + (check ? check.units : best.units) + " mines left at this sweeper's turn) but was not swept.";
+		},
+
+		/**
+		 * Sweep from this ship: take its position, owner and weapons. Other players' beam types and fighters are
+		 * hidden, so the best beam and a full set of beams are assumed where they are not seen.
+		 */
+		useSweepShip: function (ship) {
+			var d = this.sweepDraft;
+			d.x = ship.x;
+			d.y = ship.y;
+			d.shipId = ship.id;
+			d.locType = "ship";
+			d.label = this.shipLabel(ship) + " (" + ship.x + ", " + ship.y + ")";
+			if (ship.ownerid > 0 && ship.ownerid != d.ownerId) {
+				d.ownerId = ship.ownerid;
+				d.affects = this.defaultSweepAffects(d.ownerId);
+			}
+			var notes = [];
+			var known = ship.ownerid == vgap.player.id || ship.allyupdate;
+			var hull = vgap.getHull(ship.hullid);
+			var raceId = this.raceOf(d.ownerId);
+
+			d.beams = ship.beams > 0 ? ship.beams : (!known && hull ? hull.beams || 0 : 0);
+			if (!known && !(ship.beams > 0) && d.beams > 0)
+				notes.push("Beams not seen, a full set assumed");
+			if (ship.beamid > 0)
+				d.beamId = ship.beamid;
+			else if (!known && d.beams > 0) {
+				d.beamId = this.bestBeamId();
+				notes.push("Beam type not seen, the best beam assumed");
+			}
+			if (raceId == 12 && hull && d.beams > 0) {	//horwasp beams come from the clans aboard
+				d.beamId = known && hull.cargo > 0 ? Math.min(10, Math.floor((ship.clans / hull.cargo) * 9) + 1) : 10;
+				notes.push("Horwasp beams " + (known ? "from the clans aboard" : "assumed at their best"));
+			}
+
+			d.fighters = 0;
+			if (raceId == 11 && (ship.bays > 0 || (hull && hull.fighterbays > 0))) {
+				d.fighters = ship.ammo || 0;
+				if (!known)
+					notes.push("Fighters not seen, enter how many it carries");
+			}
+
+			if (ship.ownerid == vgap.player.id && ship.mission != 1)
+				notes.push("<span style='color: #FFB000'>Set its mission to Mine Sweep for it to sweep</span>");
+			if (known && !(ship.neutronium > 0))
+				notes.push("<span style='color: #FFB000'>No fuel: it will not sweep</span>");
+			d.sweepNote = notes.join("<br/>");
+		},
+
+		resetSweepDraft: function () {
+			this.sweepDraft = this.newSweepDraft(this.sweepDraft ? this.sweepDraft.ownerId : null);
+			this.sweepEditingIndex = null;
+			this.setPickMode(null);
+			vgap.map.draw();
+		},
+
+		editSweepPlan: function (index) {
+			var p = this.sweepPlans[index];
+			if (!p)
+				return;
+			this.sweepDraft = $.extend(true, {}, p);
+			this.sweepEditingIndex = index;
+			this.setPickMode(null);
+			vgap.map.draw();
+		},
+
+		/**
+		 * Add the sweep draft as a planned sweeper, or update the one being edited, then reset the dialog
+		 */
+		addSweepPlan: function () {
+			var d = this.sweepDraft;
+			if (d.x == null || !(d.beams > 0 || d.fighters > 0))
+				return;
+			this.checkTurn();
+			var plan = $.extend(true, {}, d, { turnKey: this.predictionsTurn });
+			if (this.sweepEditingIndex != null && this.sweepEditingIndex < this.sweepPlans.length)
+				this.sweepPlans[this.sweepEditingIndex] = plan;
+			else
+				this.sweepPlans.push(plan);
+			this.savePredictions();
+			this.resetSweepDraft();
+		},
+
+		removeSweepPlan: function (index) {
+			this.sweepPlans.splice(index, 1);
+			if (this.sweepEditingIndex === index)
+				this.sweepEditingIndex = null;
+			else if (this.sweepEditingIndex != null && this.sweepEditingIndex > index)
+				this.sweepEditingIndex--;
+			this.savePredictions();
+			this.updateSweepDialog();
+			vgap.map.draw();
+		},
+
+		clearSweepPlans: function () {
+			this.sweepPlans = [];
+			this.sweepEditingIndex = null;
+			this.savePredictions();
+			this.updateSweepDialog();
+			vgap.map.draw();
+		},
+
 		/**
 		 * Host LayMinefield for one predicted laying
 		 */
@@ -1748,13 +2316,14 @@ function wrapper() { // wrapper for injection
 
 		/**
 		 * Ships and starbases that will sweep mines this turn
+		 * @param excludeShipIds  ships given a planned sweep, which sweep as planned instead
 		 * @return      list of {ownerId, x, y, beams, beamId, fighters}
 		 */
-		getSweepers: function () {
+		getSweepers: function (excludeShipIds) {
 			var sweepers = [];
 			for (var i = 0; i < vgap.ships.length; i++) {
 				var s = vgap.ships[i];
-				if (s.id <= 0)
+				if (s.id <= 0 || (excludeShipIds && excludeShipIds.indexOf(s.id) >= 0))
 					continue;
 				var raceId = this.raceOf(s.ownerid);
 				var hull = vgap.getHull(s.hullid);
@@ -1762,6 +2331,10 @@ function wrapper() { // wrapper for injection
 				//other players' ships assumed to sweep: allied ones when that is chosen, and those of the chosen races
 				var assumed = s.ownerid != vgap.player.id && ((this.assumeAlliedSweep && vgap.allied(s.ownerid)) || !!this.sweepPlayers[s.ownerid]);
 				var beams = 0, beamId = 0, fighters = 0;
+				//only your own ships' sweep missions count (as in NU's own prediction); other players' ships, allies
+				//sharing updates included, sweep only when assumed in the Sweeping list
+				if (s.ownerid != vgap.player.id && !assumed)
+					continue;
 
 				if (known) {
 					//loadout and orders are visible: an assumed sweeper sweeps whatever its mission, the rest only on mine sweep
@@ -1787,7 +2360,7 @@ function wrapper() { // wrapper for injection
 					continue;
 
 				if (beams > 0 || fighters > 0)
-					sweepers.push({ ownerId: s.ownerid, x: s.x, y: s.y, beams: beams, beamId: beamId, fighters: fighters });
+					sweepers.push({ shipId: s.id, ownerId: s.ownerid, x: s.x, y: s.y, beams: beams, beamId: beamId, fighters: fighters, label: this.shipLabel(s) + (assumed && (!known || s.mission != 1) ? " (assumed)" : "") });
 			}
 
 			var starbases = vgap.mystarbases || [];
@@ -1798,7 +2371,7 @@ function wrapper() { // wrapper for injection
 				var planet = vgap.getPlanet(sb.planetid);
 				var beams = Math.min(10, Math.round(Math.sqrt((planet.defense + sb.defense) / 3)));
 				var fighters = this.hasAdvantage(planet.ownerid, 41) ? sb.fighters : 0;
-				sweepers.push({ ownerId: planet.ownerid, x: planet.x, y: planet.y, beams: beams, beamId: sb.beamtechlevel, fighters: fighters });
+				sweepers.push({ ownerId: planet.ownerid, x: planet.x, y: planet.y, beams: beams, beamId: sb.beamtechlevel, fighters: fighters, label: "Starbase at " + planet.name });
 			}
 			return sweepers;
 		},
@@ -1826,7 +2399,12 @@ function wrapper() { // wrapper for injection
 			if (distanceToSweep > 0 && !(sw.fighters > 0 && distanceOutside <= 100))
 				return;
 
-			if (this.safePassage(sw.ownerId, field.ownerid))
+			//a planned sweeper sweeps the players chosen in the sweep dialog, the rest those without safe passage
+			if (sw.affects) {
+				if (!sw.affects[field.ownerid])
+					return;
+			}
+			else if (this.safePassage(sw.ownerId, field.ownerid))
 				return;
 			if (this.raceOf(sw.ownerId) == 12 && this.raceOf(field.ownerid) == 12)	//horwasp don't sweep horwasp mines
 				return;
@@ -1877,17 +2455,22 @@ function wrapper() { // wrapper for injection
 		 * the fields they touch.
 		 * @param predictions   list of layings, laid in order
 		 * @param withAftermath also sweep, decay and run mines destroy mines on all fields (stored on each field as
-		 *                      finalUnits / finalRadius, with collidedUnits and collisions for mines destroy mines)
-		 * @return      {fields: all minefields after laying, results: [{field, joined, torpsUsed, unitsLaid, capped}]}
+		 *                      finalUnits / finalRadius, with collidedUnits and collisions for mines destroy mines,
+		 *                      and plannedSweptUnits for the planned sweepers)
+		 * @param sweepPlans    planned sweepers, swept after the visible ones (default: the added sweep plans)
+		 * @return      {fields: all minefields after laying, results: [{field, joined, torpsUsed, unitsLaid, capped}],
+		 *              sweepResults: per sweep plan [{field, units}]}
 		 */
-		simulateLaying: function (predictions, withAftermath) {
+		simulateLaying: function (predictions, withAftermath, sweepPlans) {
+			if (!sweepPlans)
+				sweepPlans = this.sweepPlans;
 			var fields = this.getThisTurnMinefields(predictions.map(function (p) { return p.shipId; }));
 			var results = [];
 			for (var i = 0; i < predictions.length; i++)
 				results.push(this.layMines(fields, predictions[i]));
 
-			if (!withAftermath || results.length == 0)
-				return { fields: fields, results: results };
+			if (!withAftermath || (results.length == 0 && sweepPlans.length == 0))
+				return { fields: fields, results: results, sweepResults: [] };
 
 			//every field is swept and decayed, since any of them can collide with a predicted field afterwards.
 			//Work on copies so the returned fields stay as laid.
@@ -1897,13 +2480,51 @@ function wrapper() { // wrapper for injection
 				field.after = { ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, ishidden: field.ishidden, units: field.units, radius: field.radius, sweptUnits: 0 };
 			}
 
-			var sweepers = this.getSweepers();
-			for (var s = 0; s < sweepers.length; s++) {
-				for (var i = 0; i < fields.length; i++)
-					this.sweepField(fields[i].after, sweepers[s]);
+			//host order: ships sweep by ship id (a planned sweeper on a ship takes that ship's turn), then the planned
+			//sweepers on a square, then starbases. Each sweep shrinks the field, so later sweepers can find it out of reach.
+			var plannedShipIds = sweepPlans.map(function (p) { return p.shipId; }).filter(function (id) { return id > 0; });
+			var order = this.getSweepers(plannedShipIds).map(function (sw) { return { sw: sw, shipId: sw.shipId || 0, plan: -1 }; });
+			for (var s = 0; s < sweepPlans.length; s++)
+				order.push({ sw: this.planSweeper(sweepPlans[s]), shipId: sweepPlans[s].locType == "ship" && sweepPlans[s].shipId > 0 ? sweepPlans[s].shipId : 0, plan: s });
+			var rank = function (e) { return e.shipId > 0 ? 0 : (e.plan >= 0 ? 1 : 2); };
+			order.forEach(function (e, n) { e.n = n; });
+			order.sort(function (a, b) { return rank(a) - rank(b) || a.shipId - b.shipId || a.n - b.n; });
+
+			for (var i = 0; i < fields.length; i++) {
+				fields[i].after.plannedSweptUnits = 0;
+				fields[i].after.otherSweeps = [];
+				fields[i].after.planChecks = {};
 			}
+			var sweepResults = sweepPlans.map(function () { return []; });
+			for (var o = 0; o < order.length; o++) {
+				var e = order[o];
+				for (var i = 0; i < fields.length; i++) {
+					var after = fields[i].after;
+					var before = after.units;
+					//the field as this planned sweeper finds it, and who swept it before
+					if (e.plan >= 0)
+						after.planChecks[e.plan] = { units: before, radius: after.radius, earlier: after.otherSweeps.slice() };
+					this.sweepField(after, e.sw);
+					if (after.units < before) {
+						if (e.plan >= 0) {
+							after.plannedSweptUnits += before - after.units;
+							sweepResults[e.plan].push({ field: fields[i], units: before - after.units });
+						}
+						else
+							after.otherSweeps.push({ label: e.sw.label, units: before - after.units });
+					}
+				}
+			}
+			//the planned sweepers take the field from the size it would have without them to the size it has with them
 			for (var i = 0; i < fields.length; i++) {
 				var after = fields[i].after;
+				after.prePlannedUnits = after.units + after.plannedSweptUnits;
+				after.prePlannedRadius = vgap.minefieldRadius(after.prePlannedUnits);
+			}
+
+			for (var i = 0; i < fields.length; i++) {
+				var after = fields[i].after;
+				after.postPlannedRadius = after.radius;
 				this.decayField(after);
 				after.decayedUnits = after.units;
 				after.decayedRadius = after.radius;
@@ -1922,12 +2543,25 @@ function wrapper() { // wrapper for injection
 				field.finalUnits = after.units;
 				field.finalRadius = after.radius;
 				field.sweptUnits = after.sweptUnits;
+				field.plannedSweptUnits = after.plannedSweptUnits;
+				field.prePlannedRadius = after.prePlannedRadius;
+				field.prePlannedUnits = after.prePlannedUnits;
+				field.otherSweeps = after.otherSweeps || [];
+				field.planChecks = after.planChecks || {};
+				field.postPlannedRadius = after.postPlannedRadius;
 			}
 			for (var c = 0; c < collisions.length; c++) {
 				collisions[c].a.collisions.push({ field: collisions[c].b, units: collisions[c].units });
 				collisions[c].b.collisions.push({ field: collisions[c].a, units: collisions[c].units });
 			}
-			return { fields: fields, results: results, collisions: collisions };
+			return { fields: fields, results: results, collisions: collisions, sweepResults: sweepResults };
+		},
+
+		/**
+		 * A sweep plan as a sweeper for sweepField
+		 */
+		planSweeper: function (p) {
+			return { ownerId: p.ownerId, x: p.x, y: p.y, beams: p.beams || 0, beamId: p.beamId || 0, fighters: this.raceOf(p.ownerId) == 11 ? (p.fighters || 0) : 0, affects: p.affects || {}, planned: true };
 		},
 
 		/**
@@ -1993,6 +2627,46 @@ function wrapper() { // wrapper for injection
 		},
 
 		/**
+		 * Is the sweep dialog's pending sweeper complete enough to preview on the map
+		 */
+		sweepPreviewActive: function () {
+			var d = this.sweepDraft;
+			return !!d && d.x != null && (d.beams > 0 || d.fighters > 0) && this.sweepDialogOpen();
+		},
+
+		/**
+		 * The sweep plans with the sweep dialog's draft in them: in place of the plan being edited, or added at the end
+		 * @return      {plans, index of the draft}
+		 */
+		sweepPlansWithDraft: function () {
+			var list = this.sweepPlans.slice();
+			if (this.sweepEditingIndex != null) {
+				list[this.sweepEditingIndex] = this.sweepDraft;
+				return { plans: list, index: this.sweepEditingIndex };
+			}
+			list.push(this.sweepDraft);
+			return { plans: list, index: list.length - 1 };
+		},
+
+		/**
+		 * The sweep plans shown on the map: the added ones, plus the sweep dialog's pending sweeper as a preview
+		 * @return      {plans, draftIndex: index of the preview, -1 when there is none}
+		 */
+		activeSweepPlans: function () {
+			if (!this.sweepPreviewActive())
+				return { plans: this.sweepPlans, draftIndex: -1 };
+			var withDraft = this.sweepPlansWithDraft();
+			return { plans: withDraft.plans, draftIndex: withDraft.index };
+		},
+
+		/**
+		 * Is there anything to simulate: predicted layings or planned sweepers (including the dialogs' previews)
+		 */
+		hasSimulation: function () {
+			return this.activePredictions().predictions.length > 0 || this.activeSweepPlans().plans.length > 0;
+		},
+
+		/**
 		 * The fields the predictions lay into, after this turn's sweeping and decay, each once. Cached between map
 		 * draws since the hover scan asks on every mouse move; anything that changes them redraws the map.
 		 */
@@ -2001,19 +2675,22 @@ function wrapper() { // wrapper for injection
 		},
 
 		/**
-		 * The predicted fields (see getPredictedFields) and the other fields they collide with (mines destroy mines),
-		 * cached between map draws like getPredictedFields
-		 * @return      {fields, collided}
+		 * The predicted fields (see getPredictedFields) and the other fields changed by the predictions: those they
+		 * collide with (mines destroy mines) and those the planned sweepers sweep. Cached between map draws like
+		 * getPredictedFields.
+		 * @return      {fields, affected, sweepers: the planned sweepers shown, sweepDraftIndex}
 		 */
 		getPredictedSimulation: function () {
 			this.checkTurn();
 			if (this.predictedFieldsCache)
 				return this.predictedFieldsCache;
 			var fields = [];
-			var collided = [];
+			var affected = [];
 			var active = this.activePredictions();
-			if (active.predictions.length > 0) {
-				var results = this.simulateLaying(active.predictions, true).results;
+			var plans = this.activeSweepPlans();
+			if (active.predictions.length > 0 || plans.plans.length > 0) {
+				var sim = this.simulateLaying(active.predictions, true, plans.plans);
+				var results = sim.results;
 				for (var i = 0; i < results.length; i++) {
 					var field = results[i].field;
 					if (fields.indexOf(field) < 0) {
@@ -2026,18 +2703,29 @@ function wrapper() { // wrapper for injection
 					if (i == active.draftIndex)
 						field.hasPreview = true;
 				}
-				for (var i = 0; i < fields.length; i++) {
-					for (var c = 0; c < fields[i].collisions.length; c++) {
-						var other = fields[i].collisions[c].field;
-						if (fields.indexOf(other) < 0 && collided.indexOf(other) < 0) {
-							other.joinedId = other.id > 0 ? other.id : 0;
-							other.predictionCount = 0;
-							collided.push(other);
-						}
+				var addAffected = function (other) {
+					if (fields.indexOf(other) < 0 && affected.indexOf(other) < 0) {
+						other.joinedId = other.id > 0 ? other.id : 0;
+						other.predictionCount = 0;
+						affected.push(other);
+					}
+				};
+				//fields the planned sweepers sweep, and what those (and the predicted fields) then collide with
+				for (var s = 0; s < sim.sweepResults.length; s++) {
+					for (var h = 0; h < sim.sweepResults[s].length; h++) {
+						var swept = sim.sweepResults[s][h].field;
+						addAffected(swept);
+						if (s == plans.draftIndex)
+							swept.hasSweepPreview = true;
 					}
 				}
+				var changed = fields.concat(affected);
+				for (var i = 0; i < changed.length; i++) {
+					for (var c = 0; c < changed[i].collisions.length; c++)
+						addAffected(changed[i].collisions[c].field);
+				}
 			}
-			this.predictedFieldsCache = { fields: fields, collided: collided };
+			this.predictedFieldsCache = { fields: fields, affected: affected, sweepers: plans.plans, sweepDraftIndex: plans.draftIndex };
 			return this.predictedFieldsCache;
 		},
 
@@ -2060,17 +2748,31 @@ function wrapper() { // wrapper for injection
 		},
 
 		/**
-		 * Lines for NU's hover panel of a real minefield that a predicted field collides with
+		 * Hover line for the mines a field loses to the planned sweepers
+		 */
+		plannedSweepLine: function (field) {
+			if (!(field.plannedSweptUnits > 0))
+				return "";
+			return "<div style='color: " + this.sweepColor + "'>PLANNED SWEEP: -" + field.plannedSweptUnits + " mines by planned sweepers" +
+				(field.hasSweepPreview ? " (including the sweeper set up in the dialog)" : "") + "</div>";
+		},
+
+		/**
+		 * Lines for NU's hover panel of a real minefield that a predicted field collides with or a planned sweeper sweeps
 		 */
 		predictedCollisionLine: function (minefield) {
-			if (!(minefield.id > 0) || this.hideMinefields || this.activePredictions().predictions.length == 0)
+			if (!(minefield.id > 0) || this.hideMinefields || !this.hasSimulation())
 				return "";
-			var collided = this.getPredictedSimulation().collided;
-			for (var i = 0; i < collided.length; i++) {
-				var field = collided[i];
+			var affected = this.getPredictedSimulation().affected;
+			for (var i = 0; i < affected.length; i++) {
+				var field = affected[i];
 				if (field.id == minefield.id) {
-					return "<div style='color: " + this.collisionColor + "'>PREDICTED: " + field.collidedUnits + " mines destroyed by predicted mines &rarr; " +
-						field.finalUnits + " mines, radius " + field.finalRadius + " (after sweeping and decay)</div>" + this.collisionLines(field);
+					var html = this.plannedSweepLine(field);
+					if (field.collidedUnits > 0)
+						html += "<div style='color: " + this.collisionColor + "'>PREDICTED: " + field.collidedUnits + " mines destroyed by mines destroy mines</div>";
+					html += "<div style='color: " + (field.collidedUnits > 0 ? this.collisionColor : this.sweepColor) + "'>&rarr; " +
+						field.finalUnits + " mines, radius " + field.finalRadius + " (after sweeping, decay and mines destroy mines)</div>";
+					return html + this.collisionLines(field);
 				}
 			}
 			return "";
@@ -2093,22 +2795,29 @@ function wrapper() { // wrapper for injection
 
 			var html = "<div class='ItemSelection " + cls + "' style='border: 1px dashed " + this.predictColor + ";'>";
 			html += "<img src='" + img + "'/>";
-			html += "<div class='ItemTitle' style='color: #FF6060'>" + (field.hasPreview ? "PREVIEW" : "PREDICTED") + (field.isweb ? " Web" : "") + " Minefield</div>";
+			html += "<div class='ItemTitle' style='color: #FF6060'>" + (field.hasPreview || field.hasSweepPreview ? "PREVIEW" : "PREDICTED") + (field.isweb ? " Web" : "") + " Minefield</div>";
 			if (field.hasPreview)
 				html += "<div style='color: #FFFF80'>Includes the laying set up in the dialog (not laid yet)</div>";
-			if (inCleared)
-				html += "<div style='color: " + this.collisionColor + "'>" + (field.finalUnits > 0 ? "Area cleared" : "Field destroyed") + " by mines destroy mines</div>";
+			if (inCleared) {
+				var causes = [];
+				if (field.plannedSweptUnits > 0)
+					causes.push("planned sweepers");
+				if (field.collidedUnits > 0)
+					causes.push("mines destroy mines");
+				html += "<div style='color: " + (field.collidedUnits > 0 ? this.collisionColor : this.sweepColor) + "'>" + (field.finalUnits > 0 ? "Area cleared" : "Field destroyed") + " by " + causes.join(" and ") + "</div>";
+			}
 			html += "<div>Mines: " + field.finalUnits + " (" + field.laidUnits + " as laid)</div>";
 			html += "<div>Radius: " + field.finalRadius + " (" + field.laidRadius + " as laid)</div>";
 			if (field.sweptUnits > 0)
 				html += "<div>Swept: " + field.sweptUnits + "</div>";
+			html += this.plannedSweepLine(field);
 			html += this.collisionLines(field);
 			if (vgap.minefieldDensity(field.finalUnits) > 1)
 				html += "<div>Density: " + vgap.minefieldDensity(field.finalUnits) + "</div>";
 			if (field.predictionCount > 0)
 				html += "<div>" + (field.joinedId ? "Joins minefield " + field.joinedId : "New field") + (field.predictionCount > 1 ? ", " + field.predictionCount + " layings" : "") + "</div>";
 			else
-				html += "<div>" + (field.joinedId ? "Minefield " + field.joinedId : "Field from your ships' orders") + ", hit by predicted mines</div>";
+				html += "<div>" + (field.joinedId ? "Minefield " + field.joinedId : "Field from your ships' orders") + ", changed by the predictions</div>";
 
 			//predicted change this turn, from the field's current size
 			var current = null;
@@ -2128,8 +2837,9 @@ function wrapper() { // wrapper for injection
 		/**
 		 * Hatching for predicted fields; the preview of the dialog's pending laying gets a fainter one
 		 */
-		getHatchPattern: function (ctx, preview) {
-			var key = preview ? "previewHatchPattern" : "hatchPattern";
+		getHatchPattern: function (ctx, preview, color) {
+			color = color || this.predictColor;
+			var key = (preview ? "previewHatchPattern" : "hatchPattern") + (color == this.predictColor ? "" : color);
 			if (this[key])
 				return this[key];
 			var size = 8;
@@ -2137,9 +2847,9 @@ function wrapper() { // wrapper for injection
 			canvas.width = size;
 			canvas.height = size;
 			var pctx = canvas.getContext("2d");
-			pctx.fillStyle = colorToRGBA(this.predictColor, preview ? 0.06 : 0.12);
+			pctx.fillStyle = colorToRGBA(color, preview ? 0.06 : 0.12);
 			pctx.fillRect(0, 0, size, size);
-			pctx.strokeStyle = colorToRGBA(this.predictColor, preview ? 0.4 : 0.75);
+			pctx.strokeStyle = colorToRGBA(color, preview ? 0.4 : 0.75);
 			pctx.lineWidth = 1.5;
 			pctx.beginPath();
 			//diagonal lines, drawn past the corners so the tiles join up
@@ -2209,7 +2919,7 @@ function wrapper() { // wrapper for injection
 			//predicted field collides with count at their size after mines destroy mines
 			var collided = {};
 			for (var i = 0; i < sim.fields.length; i++) {
-				if (sim.fields[i].id > 0 && sim.fields[i].collidedUnits > 0)
+				if (sim.fields[i].id > 0 && (sim.fields[i].collidedUnits > 0 || sim.fields[i].plannedSweptUnits > 0))
 					collided[sim.fields[i].id] = sim.fields[i];
 			}
 			var current = vgap.minefields.filter(function (mf) {
@@ -2324,16 +3034,28 @@ function wrapper() { // wrapper for injection
 		 * @param drawInner  also draw the inner circle (the predicted fields already show it as their hatched circle)
 		 */
 		drawCollision: function (ctx, field, drawInner) {
-			if (!(field.collidedUnits > 0))
-				return;
+			if (field.collidedUnits > 0)
+				this.drawShrink(ctx, field, field.preCollisionRadius, field.finalRadius, this.collisionColor, drawInner);
+		},
+
+		/**
+		 * Show the mines a field loses to the planned sweepers the same way, in cyan: from its size before them to its
+		 * size after (after decay too, unless mines destroy mines then takes over and draws the rest)
+		 */
+		drawPlannedSweep: function (ctx, field, drawInner) {
+			if (field.plannedSweptUnits > 0)
+				this.drawShrink(ctx, field, field.prePlannedRadius, field.collidedUnits > 0 ? field.postPlannedRadius : field.finalRadius, this.sweepColor, drawInner && !(field.collidedUnits > 0));
+		},
+
+		drawShrink: function (ctx, field, outerRadius, innerRadius, color, drawInner) {
 			var map = vgap.map;
 			var sx = map.screenX(field.x);
 			var sy = map.screenY(field.y);
-			var outer = field.preCollisionRadius * map.zoom;
-			var inner = Math.max(0, field.finalRadius) * map.zoom;
+			var outer = outerRadius * map.zoom;
+			var inner = Math.max(0, innerRadius) * map.zoom;
 
 			ctx.save();
-			ctx.strokeStyle = colorToRGBA(this.collisionColor, 0.9);
+			ctx.strokeStyle = colorToRGBA(color, 0.9);
 			ctx.lineWidth = 1.5;
 			ctx.setLineDash([]);
 			ctx.beginPath();
@@ -2383,8 +3105,11 @@ function wrapper() { // wrapper for injection
 			var dialogOpen = $("#MinePredictTool").length > 0;
 			var draft = this.draft;
 			var showDraft = dialogOpen && draft && draft.x != null;
+			var sweepDraft = this.sweepDraft;
+			var showSweepDraft = this.sweepDialogOpen() && sweepDraft && sweepDraft.x != null;
 			var active = this.activePredictions();
-			if (active.predictions.length == 0 && !showDraft)
+			var plans = this.activeSweepPlans();
+			if (active.predictions.length == 0 && plans.plans.length == 0 && !showDraft && !showSweepDraft)
 				return;
 
 			var map = vgap.map;
@@ -2394,11 +3119,30 @@ function wrapper() { // wrapper for injection
 
 			//Hide Minefields hides the predicted fields too (the pending laying's crosshair stays so the dialog is usable).
 			//The pending laying is simulated with the laid predictions and its field drawn fainter with a dashed edge.
-			if (active.predictions.length > 0 && !this.hideMinefields) {
+			if ((active.predictions.length > 0 || plans.plans.length > 0) && !this.hideMinefields) {
 				var sim = this.getPredictedSimulation();
-				//other players' fields the predicted fields collide with: their size before and after the collision
-				for (var i = 0; i < sim.collided.length; i++)
-					this.drawCollision(ctx, sim.collided[i], true);
+				//other fields the predictions change: their size before and after the planned sweepers and the collision.
+				//NU still draws a swept field at its current size, so the band the planned sweepers clear is shaded
+				//over, leaving the field looking the size it will be.
+				for (var i = 0; i < sim.affected.length; i++) {
+					var swept = sim.affected[i];
+					if (swept.plannedSweptUnits > 0) {
+						var cx = map.screenX(swept.x);
+						var cy = map.screenY(swept.y);
+						var outerR = Math.max(swept.prePlannedRadius, swept.finalRadius) * map.zoom;
+						var innerR = Math.max(0, swept.finalRadius) * map.zoom;
+						ctx.beginPath();
+						ctx.arc(cx, cy, outerR, 0, Math.PI * 2, false);
+						if (innerR > 0)
+							ctx.arc(cx, cy, innerR, 0, Math.PI * 2, true);
+						ctx.fillStyle = "rgba(0,0,0,0.25)";
+						ctx.fill("evenodd");
+						ctx.fillStyle = this.getHatchPattern(ctx, true, this.sweepColor);
+						ctx.fill("evenodd");
+					}
+					this.drawPlannedSweep(ctx, swept, true);
+					this.drawCollision(ctx, sim.affected[i], true);
+				}
 
 				for (var i = 0; i < sim.fields.length; i++) {
 					var field = sim.fields[i];
@@ -2426,12 +3170,51 @@ function wrapper() { // wrapper for injection
 						ctx.stroke();
 						ctx.setLineDash([]);
 					}
+					this.drawPlannedSweep(ctx, field, false);
 					this.drawCollision(ctx, field, false);
 					ctx.fillStyle = this.predictColor;
 					ctx.beginPath();
 					ctx.arc(sx, sy, 2, 0, Math.PI * 2, false);
 					ctx.fill();
 				}
+			}
+
+			//planned sweepers: a cyan ring on the sweeper (dashed for the dialog's preview), and a dotted ring
+			//at the 100 ly reach of Colonial fighters
+			for (var i = 0; i < plans.plans.length; i++) {
+				var plan = plans.plans[i];
+				if (plan.x == null)
+					continue;
+				var qx = map.screenX(plan.x);
+				var qy = map.screenY(plan.y);
+				ctx.strokeStyle = colorToRGBA(this.sweepColor, 0.95);
+				ctx.lineWidth = 2;
+				ctx.setLineDash(i == plans.draftIndex ? [3, 2] : []);
+				ctx.beginPath();
+				ctx.arc(qx, qy, 6, 0, Math.PI * 2, false);
+				ctx.stroke();
+				if (this.planSweeper(plan).fighters > 0) {
+					ctx.strokeStyle = colorToRGBA(this.sweepColor, 0.5);
+					ctx.lineWidth = 1;
+					ctx.setLineDash([2, 4]);
+					ctx.beginPath();
+					ctx.arc(qx, qy, 100 * map.zoom, 0, Math.PI * 2, false);
+					ctx.stroke();
+				}
+				ctx.setLineDash([]);
+			}
+
+			if (showSweepDraft) {
+				var tx = map.screenX(sweepDraft.x);
+				var ty = map.screenY(sweepDraft.y);
+				ctx.strokeStyle = colorToRGBA(this.sweepColor, 0.9);
+				ctx.lineWidth = 1.5;
+				ctx.beginPath();
+				ctx.moveTo(tx - 10, ty);
+				ctx.lineTo(tx + 10, ty);
+				ctx.moveTo(tx, ty - 10);
+				ctx.lineTo(tx, ty + 10);
+				ctx.stroke();
 			}
 
 			if (showDraft) {
@@ -2535,13 +3318,13 @@ function wrapper() { // wrapper for injection
 		var plugin = vgap.plugins["mineLayeringPlugin"];
 		var found = plugin.oldMinefieldsAt.apply(this, arguments);
 		plugin.checkTurn();
-		if (vgap.editmode || plugin.hideMinefields || plugin.activePredictions().predictions.length == 0)
+		if (vgap.editmode || plugin.hideMinefields || !plugin.hasSimulation())
 			return found;
 		try {
 			var sim = plugin.getPredictedSimulation();
 			var add = function (field, collidedOnly) {
-				//a field that loses mines to mines destroy mines also shows over the area it loses
-				var reach = Math.max(field.finalRadius, field.collidedUnits > 0 ? field.preCollisionRadius : 0);
+				//a field that loses mines to mines destroy mines or planned sweepers also shows over the area it loses
+				var reach = Math.max(field.finalRadius, field.collidedUnits > 0 ? field.preCollisionRadius : 0, field.plannedSweptUnits > 0 ? field.prePlannedRadius : 0);
 				if (!(reach > 0))
 					return;
 				var dist = plugin.distance(field.x, field.y, x, y);
@@ -2553,7 +3336,7 @@ function wrapper() { // wrapper for injection
 				found.push({ isPredicted: true, field: field, inCleared: dist > field.finalRadius, id: 0, ownerid: field.ownerid, x: field.x, y: field.y, isweb: field.isweb, units: field.finalUnits, radius: field.finalRadius });
 			};
 			sim.fields.forEach(function (field) { add(field, false); });
-			sim.collided.forEach(function (field) { add(field, true); });
+			sim.affected.forEach(function (field) { add(field, true); });
 		} catch (err) {
 			console.log("MineLayering plugin: predicted minefield scan failed. " + err);
 		}
@@ -2584,15 +3367,15 @@ function wrapper() { // wrapper for injection
 
 
 	/**
-	 * Clicking another map tool button closes the prediction dialog. NU's buttons stop their clicks from bubbling,
-	 * so this listens in the capture phase. Hide Minefields (often used alongside predictions), menu Back buttons and
-	 * the predict button itself leave it open.
+	 * Clicking another map tool button closes the prediction and sweep dialogs. NU's buttons stop their clicks from
+	 * bubbling, so this listens in the capture phase. Hide Minefields (often used alongside predictions), menu Back
+	 * buttons and the dialogs' own buttons leave them open.
 	 */
 	document.addEventListener("click", function (e) {
-		if (!$("#MinePredictTool").length)
+		if (!$("#MinePredictTool, #MineSweepTool").length)
 			return;
 		var button = $(e.target).closest(".mapbutton");
-		if (button.length && !button.is(".minepredictmenu, .minehidemenu, .MapToolsBack")) {
+		if (button.length && !button.is(".minepredictmenu, .minesweepmenu, .minehidemenu, .MapToolsBack")) {
 			vgap.plugins["mineLayeringPlugin"].dismissPredictDialog();
 			//redraw so the pending laying's crosshair and outline go too
 			if (vgap.map && vgap.map.ctx)
@@ -2619,7 +3402,7 @@ function wrapper() { // wrapper for injection
 	 */
 	vgapMap.prototype.click = function (e) {
 		var plugin = vgap.plugins["mineLayeringPlugin"];
-		if (plugin.pickMode && $("#MinePredictTool").length) {
+		if (plugin.pickMode && $("#MinePredictTool, #MineSweepTool").length) {
 			plugin.handlePickClick(e);
 			return;
 		}
@@ -2638,11 +3421,12 @@ function wrapper() { // wrapper for injection
 		$(".minelayermenu").removeClass("minelayeractive");
 		$("#MineLayerTool").remove();
 
-		//and closes the mine laying prediction dialog (the predicted fields stay until cleared in the dialog)
+		//and closes the mine laying prediction and sweep dialogs (the predictions stay until cleared in the dialogs)
 		plugin.pickMode = null;
 		plugin.predictedFieldsCache = null;
-		$("#MinePredictTool").remove();
+		$("#MinePredictTool, #MineSweepTool").remove();
 		$(".minepredictmenu").removeClass("minepredictactive");
+		$(".minesweepmenu").removeClass("minesweepactive");
 
 		//execute the normal clearTools function
 		plugin.oldClearTools.apply(this, arguments);
